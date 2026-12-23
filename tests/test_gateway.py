@@ -1,10 +1,14 @@
+import datetime
 import http.client
+import io
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -19,18 +23,14 @@ class TestConfig:
     ollama_base_url = "https://example.invalid"
     request_timeout = 1
     model_cache_seconds = 300
-    keys_file = ""  # KeyPool tests point this at a temp file per-test
     exhausted_statuses = {402, 429}
-    exhausted_patterns = ["quota", "limit", "usage", "insufficient", "exhausted"]
-    key_cooldown_seconds = 3600
+    exhausted_patterns = ["quota", "usage limit", "insufficient", "exhausted"]
+    quota_cooldown_seconds = 300
     usage_poll_seconds = 60
-    usage_min_sample_gap_seconds = 30
-    daily_usage_window_seconds = 24 * 3600
     max_daily_usage_fraction = 0.14
-    resets_file = ""  # tests that need anchors pass a temp file per-test
-    samples_file = ""  # no persistence by default; per-test tmp file when needed
-    baseline_file = ""  # daily-baseline persistence (per-test tmp when needed)
-    daily_reset_tz = ""  # empty = system local tz
+    reset_file = ""  # tests that need files pass a temp path per test
+    baseline_file = ""
+    daily_reset_tz = "UTC"
     dynamic_cap_min = 0.02
     dynamic_cap_max = 0.5
     reset_auto_advance = True
@@ -45,14 +45,14 @@ class FakeClient:
     def __init__(self):
         self.last_body = None
 
-    def list_models(self, force=False, api_key=None):
+    def list_models(self, force=False):
         return [
             {"model": "kimi-k2.7-code", "modified_at": "2026-07-01T00:00:00Z"},
             {"model": "deepseek-v4-pro", "modified_at": "2026-07-01T00:00:00Z"},
             {"model": "gpt-oss:20b", "modified_at": "2026-07-01T00:00:00Z"},
         ]
 
-    def chat(self, body, api_key=None):
+    def chat(self, body):
         self.last_body = body
         return {
             "message": {"role": "assistant", "content": "hello from Ollama"},
@@ -62,7 +62,7 @@ class FakeClient:
             "eval_count": 4,
         }
 
-    def chat_stream(self, body, api_key=None):
+    def chat_stream(self, body):
         self.last_body = body
         return iter(
             [
@@ -220,915 +220,351 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(response["content"][0]["input"], {"city": "Berlin"})
 
 
-import tempfile
-
-
-class KeyPoolTests(unittest.TestCase):
-    def _pool_from(self, keys_lines, cooldown=3600, fallback_key=""):
-        fd, path = tempfile.mkstemp(suffix=".txt")
-        with os.fdopen(fd, "w") as handle:
-            handle.write(keys_lines)
-        cfg = gateway.Config.__new__(gateway.Config)
-        cfg.keys_file = path
-        cfg.ollama_api_key = fallback_key
-        cfg.key_cooldown_seconds = cooldown
-        try:
-            return gateway.KeyPool(cfg), path
-        finally:
-            pass
-
-    def test_loads_keys_one_per_line_ignoring_comments_and_blanks(self):
-        pool, path = self._pool_from("# comment\nollama-aaa\n\n  ollama-bbb \n")
-        self.assertEqual(pool.keys, ["ollama-aaa", "ollama-bbb"])
-        os.unlink(path)
-
-    def test_falls_back_to_env_key_when_file_absent(self):
-        cfg = gateway.Config.__new__(gateway.Config)
-        cfg.keys_file = "/does/not/exist"
-        cfg.ollama_api_key = "ollama-env"
-        cfg.key_cooldown_seconds = 3600
-        pool = gateway.KeyPool(cfg)
-        self.assertEqual(pool.keys, ["ollama-env"])
-
-    def test_raises_when_no_keys_configured(self):
-        cfg = gateway.Config.__new__(gateway.Config)
-        cfg.keys_file = "/does/not/exist"
-        cfg.ollama_api_key = ""
-        cfg.key_cooldown_seconds = 3600
-        with self.assertRaises(gateway.GatewayError):
-            gateway.KeyPool(cfg)
-
-    def test_current_returns_active_key_and_advances_on_exhaustion(self):
-        pool, path = self._pool_from("ollama-aaa\nollama-bbb\n")
-        self.assertEqual(pool.current(), "ollama-aaa")
-        pool.mark_exhausted(0, (402, "quota exceeded"))
-        self.assertIsNone(pool.current())
-        self.assertTrue(pool.advance())
-        self.assertEqual(pool.current(), "ollama-bbb")
-        os.unlink(path)
-
-    def test_all_exhausted_when_no_active_key(self):
-        pool, path = self._pool_from("ollama-aaa\nollama-bbb\n")
-        pool.mark_exhausted(0, (402, "quota"))
-        pool.mark_exhausted(1, (402, "quota"))
-        self.assertFalse(pool.advance())
-        self.assertTrue(pool.all_exhausted())
-        os.unlink(path)
-
-    def test_revive_expired_resets_key_past_cooldown(self):
-        times = [1000.0]
-
-        def fake_clock():
-            return times[0]
-
-        pool, path = self._pool_from("ollama-aaa\n", cooldown=60)
-        pool._clock = fake_clock
-        pool.mark_exhausted(0, (402, "quota"))
-        # within cooldown -> not revived
-        times[0] = 1030.0
-        pool.revive_expired()
-        self.assertIsNone(pool.current())
-        # past cooldown -> revived
-        times[0] = 1070.0
-        pool.revive_expired()
-        self.assertEqual(pool.current(), "ollama-aaa")
-        os.unlink(path)
-
-    def test_snapshot_never_exposes_key_text(self):
-        pool, path = self._pool_from("ollama-aaa\nollama-bbb\n")
-        pool.mark_exhausted(0, (402, "quota exceeded"))
-        snap = pool.snapshot()
-        self.assertEqual(snap["total"], 2)
-        self.assertEqual(snap["keys"][0]["status"], "exhausted")
-        self.assertEqual(snap["keys"][1]["status"], "active")
-        blob = json.dumps(snap)
-        self.assertNotIn("ollama-aaa", blob)
-        self.assertNotIn("ollama-bbb", blob)
-        os.unlink(path)
-
-    def test_cooldown_zero_disables_revive(self):
-        pool, path = self._pool_from("ollama-aaa\n", cooldown=0)
-        pool.mark_exhausted(0, (402, "quota"))
-        pool.revive_expired()
-        self.assertIsNone(pool.current())
-        self.assertTrue(pool.all_exhausted())
-        os.unlink(path)
-
-
-class FakeBehaviorClient:
-    """A client whose chat response depends on the api_key used.
-
-    behaviors maps key -> ("ok", response_dict) | ("exhausted", status, msg) | ("error", status, msg).
-    Records the list of keys actually used in self.calls.
-    """
-
-    def __init__(self, behaviors):
-        self.behaviors = behaviors
-        self.calls = []
-
-    def list_models(self, force=False, api_key=None):
-        return [
-            {"model": "kimi-k2.7-code", "modified_at": "2026-07-01T00:00:00Z"},
-        ]
-
-    def chat(self, body, api_key=None):
-        self.calls.append(api_key)
-        default_ok = {
-            "message": {"role": "assistant", "content": "ok"},
-            "done": True, "done_reason": "stop",
-            "prompt_eval_count": 1, "eval_count": 1,
-        }
-        behavior = self.behaviors.get(api_key, ("ok", default_ok))
-        kind = behavior[0]
-        if kind == "ok":
-            return behavior[1] if behavior[1] is not None else default_ok
-        raise gateway.GatewayError(behavior[1], behavior[2], "upstream_api_error")
-
-    def chat_stream(self, body, api_key=None):
-        self.calls.append(api_key)
-        behavior = self.behaviors.get(api_key, ("ok", None))
-        kind = behavior[0]
-        if kind == "ok":
-            return iter([
-                {"message": {"role": "assistant", "content": "ok"}, "done": False},
-                {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "eval_count": 1},
-            ])
-        raise gateway.GatewayError(behavior[1], behavior[2], "upstream_api_error")
-
-
-class RotationAppMixin:
-    """Builds a GatewayApp with a KeyPool from a temp keys file and a given client."""
-
-    @staticmethod
-    def make_app(behaviors, keys):
-        fd, path = tempfile.mkstemp(suffix=".txt")
-        with os.fdopen(fd, "w") as handle:
-            handle.write("\n".join(keys) + "\n")
-        cfg = gateway.Config.__new__(gateway.Config)
-        cfg.host = "127.0.0.1"
-        cfg.port = 0
-        cfg.gateway_api_key = "test-gateway-key"
-        cfg.ollama_api_key = ""
-        cfg.ollama_base_url = "https://example.invalid"
-        cfg.request_timeout = 1
-        cfg.model_cache_seconds = 300
-        cfg.keys_file = path
-        cfg.exhausted_statuses = {402, 429}
-        cfg.exhausted_patterns = ["quota", "limit", "usage", "insufficient", "exhausted"]
-        cfg.key_cooldown_seconds = 3600
-        cfg.usage_poll_seconds = 60
-        cfg.usage_min_sample_gap_seconds = 30
-        cfg.daily_usage_window_seconds = 24 * 3600
-        cfg.max_daily_usage_fraction = 0.14
-        cfg.resets_file = ""  # no anchor by default -> fixed fallback cap
-        cfg.samples_file = ""  # no persistence in rotation tests
-        cfg.baseline_file = ""
-        cfg.daily_reset_tz = ""
-        cfg.dynamic_cap_min = 0.02
-        cfg.dynamic_cap_max = 0.5
-        cfg.reset_auto_advance = True
-        cfg.route_overrides = {
-            "claude-sonnet-4-6": "kimi-k2.7-code",
-            "claude-opus-4-8": "deepseek-v4-pro",
-            "claude-haiku-4-5-20251001": "gpt-oss:20b",
-        }
-        client = FakeBehaviorClient(behaviors)
-        app = gateway.GatewayApp(cfg, client=client)
-        app._keys_path = path
-        app._fake_client = client
-        return app
-
-
-class KeyRotationTests(unittest.TestCase):
-    def _request(self, app, payload):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        port = server.server_address[1]
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            conn.request("POST", "/v1/messages", json.dumps(payload),
-                          {"Authorization": "Bearer test-gateway-key", "Content-Type": "application/json"})
-            resp = conn.getresponse()
-            data = resp.read()
-            conn.close()
-            return resp.status, data
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-            os.unlink(app._keys_path)
-
-    def _msg_payload(self):
-        return {"model": "claude-sonnet-4-6", "max_tokens": 8,
-                "messages": [{"role": "user", "content": "hi"}]}
-
-    def test_first_key_exhausted_rotates_to_second(self):
-        behaviors = {
-            "ollama-aaa": ("exhausted", 402, "quota exceeded"),
-            "ollama-bbb": ("ok", None),
-        }
-        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
-        status, data = self._request(app, self._msg_payload())
-        self.assertEqual(status, 200)
-        self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
-
-    def test_all_keys_exhausted_returns_503(self):
-        behaviors = {
-            "ollama-aaa": ("exhausted", 402, "quota exceeded"),
-            "ollama-bbb": ("exhausted", 429, "rate limit exceeded"),
-        }
-        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
-        status, data = self._request(app, self._msg_payload())
-        self.assertEqual(status, 503)
-        self.assertEqual(json.loads(data)["error"]["type"], "all_keys_exhausted")
-
-    def test_non_exhaustion_error_is_passed_through_without_rotation(self):
-        behaviors = {
-            "ollama-aaa": ("error", 500, "internal server error"),
-            "ollama-bbb": ("ok", None),
-        }
-        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
-        status, data = self._request(app, self._msg_payload())
-        self.assertEqual(status, 500)
-        self.assertEqual(app._fake_client.calls, ["ollama-aaa"])  # did not burn key bbb
-
-    def test_body_pattern_match_on_4xx_rotates(self):
-        behaviors = {
-            "ollama-aaa": ("exhausted", 400, "usage limit reached for this key"),
-            "ollama-bbb": ("ok", None),
-        }
-        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
-        status, data = self._request(app, self._msg_payload())
-        self.assertEqual(status, 200)
-        self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
-
-    def test_mark_exhausted_uses_captured_index_not_stale_active_index(self):
-        # Two keys; force the active key to be exhausted and verify mark_exhausted
-        # targets the index that was acquired, by checking the OTHER key stays active.
-        behaviors = {"ollama-aaa": ("exhausted", 402, "quota exceeded")}
-        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
-        # Exhaust aaa via a real request; bbb must remain active and be used next.
-        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        port = server.server_address[1]
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            conn.request("POST", "/v1/messages",
-                         json.dumps({"model": "claude-sonnet-4-6", "max_tokens": 8,
-                                     "messages": [{"role": "user", "content": "hi"}]}),
-                         {"Authorization": "Bearer test-gateway-key", "Content-Type": "application/json"})
-            resp = conn.getresponse()
-            data = resp.read()
-            conn.close()
-            # aaa exhausted -> rotated to bbb (ok default) -> 200
-            self.assertEqual(resp.status, 200)
-            self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
-            snap = app.pool.snapshot()
-            self.assertEqual(snap["keys"][0]["status"], "exhausted")
-            self.assertEqual(snap["keys"][1]["status"], "active")
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-            os.unlink(app._keys_path)
-
-    def test_revived_key_is_used_when_active_index_points_at_exhausted_key(self):
-        # Reproduces the final-review Critical bug: after staggered exhaustion
-        # + partial cooldown revival, the next request must succeed using the
-        # revived key, not 503.
-        behaviors = {"ollama-aaa": ("ok", None), "ollama-bbb": ("ok", None)}
-        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
-        pool = app.pool
-        pool.config.key_cooldown_seconds = 60
-        times = [1000.0]
-        pool._clock = lambda: times[0]
-        # Exhaust aaa first (t=1000); advance moves active_index to bbb.
-        pool.mark_exhausted(0, (402, "quota"))
-        pool.advance()  # active_index -> 1 (bbb, active)
-        # Exhaust bbb (t=1020); advance fails (aaa still exhausted), active_index stays 1.
-        times[0] = 1020.0
-        pool.mark_exhausted(1, (402, "quota"))
-        pool.advance()  # returns False; active_index stays 1 (bbb, exhausted)
-        # Advance clock past aaa's cooldown (1000+60=1060) but not bbb's (1020+60=1080).
-        times[0] = 1061.0
-        # with_rotation calls revive_expired() itself, reviving aaa only.
-        status, _ = self._request(app, self._msg_payload())
-        self.assertEqual(status, 200)
-        self.assertEqual(app._fake_client.calls, ["ollama-aaa"])
-
-
-class KeysEndpointTests(unittest.TestCase):
-    def _app(self, behaviors, keys):
-        return RotationAppMixin.make_app(behaviors, keys)
-
-    def _call(self, app, method, path, key="test-gateway-key"):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        port = server.server_address[1]
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            conn.request(method, path, None, {"Authorization": "Bearer " + key})
-            resp = conn.getresponse()
-            data = resp.read()
-            conn.close()
-            return resp.status, data
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-            os.unlink(app._keys_path)
-
-    def test_keys_snapshot_has_no_key_text(self):
-        app = self._app({}, ["ollama-aaa", "ollama-bbb"])
-        status, data = self._call(app, "GET", "/keys")
-        self.assertEqual(status, 200)
-        blob = data.decode("utf-8")
-        self.assertNotIn("ollama-aaa", blob)
-        self.assertNotIn("ollama-bbb", blob)
-        payload = json.loads(data)
-        self.assertEqual(payload["total"], 2)
-        self.assertEqual(payload["keys"][0]["status"], "active")
-
-    def test_keys_requires_auth(self):
-        app = self._app({}, ["ollama-aaa"])
-        status, _ = self._call(app, "GET", "/keys", key="wrong")
-        self.assertEqual(status, 401)
-
-    def test_keys_reload_picks_up_new_key(self):
-        app = self._app({}, ["ollama-aaa"])
-        # append a new key to the file, then reload
-        with open(app._keys_path, "a") as handle:
-            handle.write("ollama-bbb\n")
-        status, data = self._call(app, "POST", "/keys/reload")
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(data)["total"], 2)
-
-    def test_message_uses_rotation_through_http(self):
-        behaviors = {
-            "ollama-aaa": ("exhausted", 402, "quota exceeded"),
-            "ollama-bbb": ("ok", None),
-        }
-        app = self._app(behaviors, ["ollama-aaa", "ollama-bbb"])
-        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        port = server.server_address[1]
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            conn.request("POST", "/v1/messages",
-                         json.dumps({"model": "claude-sonnet-4-6", "max_tokens": 8,
-                                     "messages": [{"role": "user", "content": "hi"}]}),
-                         {"Authorization": "Bearer test-gateway-key", "Content-Type": "application/json"})
-            resp = conn.getresponse()
-            data = resp.read()
-            conn.close()
-            self.assertEqual(resp.status, 200)
-            self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-            os.unlink(app._keys_path)
-
-
-class FakeUsageClient:
-    """A UsageClient stand-in that returns a programmable usage per key index.
-
-    No network. ``map`` is index -> weekly usage fraction (or None for unknown).
-    Records every get() call so tests can assert routing behavior.
-    """
-
-    def __init__(self, mapping):
-        self.mapping = mapping
-        self.calls = []
-
-    def get(self, index, key):
-        self.calls.append(index)
-        return self.mapping.get(index)
-
-
-class UsageRotationTests(unittest.TestCase):
-    """Tests for usage-aware least-used routing and the rolling daily cap."""
-
-    def _pool(self, keys, mapping, cap=0.14, window=24 * 3600, cooldown=3600,
-              clock=None):
-        fd, path = tempfile.mkstemp(suffix=".txt")
-        with os.fdopen(fd, "w") as handle:
-            handle.write("\n".join(keys) + "\n")
-        cfg = gateway.Config.__new__(gateway.Config)
-        cfg.keys_file = path
-        cfg.ollama_api_key = ""
-        cfg.key_cooldown_seconds = cooldown
-        cfg.usage_poll_seconds = 60
-        cfg.daily_usage_window_seconds = window
-        cfg.max_daily_usage_fraction = cap
-        usage = FakeUsageClient(mapping)
-        if clock is not None:
-            # Pass wall_clock=clock so sample timestamps follow the fake clock
-            # (deterministic coalescing + aging).
-            pool = gateway.KeyPool(cfg, usage_client=usage, clock=clock, wall_clock=clock)
-        else:
-            pool = gateway.KeyPool(cfg, usage_client=usage)
-        pool._path = path
-        pool._usage = usage
-        return pool
-
-    def test_routes_to_least_used_key(self):
-        # key 0 at 0.30, key 1 at 0.10 -> must pick key 1
-        pool = self._pool(["aaa", "bbb"], {0: 0.30, 1: 0.10})
-        pool.refresh_usage()
-        index, key = pool.acquire()
-        self.assertEqual((index, key), (1, "bbb"))
-        os.unlink(pool._path)
-
-    def test_ties_break_to_lowest_index(self):
-        pool = self._pool(["aaa", "bbb"], {0: 0.20, 1: 0.20})
-        pool.refresh_usage()
-        index, _ = pool.acquire()
-        self.assertEqual(index, 0)
-        os.unlink(pool._path)
-
-    def test_unknown_usage_keys_are_usable_but_depreferrred(self):
-        # key 0 unknown (None), key 1 known low -> prefer key 1
-        pool = self._pool(["aaa", "bbb"], {0: None, 1: 0.05})
-        pool.refresh_usage()
-        index, _ = pool.acquire()
-        self.assertEqual(index, 1)
-        os.unlink(pool._path)
-
-    def test_only_unknown_usage_still_routes(self):
-        # both unknown -> must still return a key (round-robin fallback via +inf tie)
-        pool = self._pool(["aaa", "bbb"], {0: None, 1: None})
-        pool.refresh_usage()
-        index, key = pool.acquire()
-        self.assertIsNotNone(key)
-        self.assertEqual(index, 0)  # lowest index wins the +inf tie
-        os.unlink(pool._path)
-
-    def test_daily_cap_locks_a_key_when_delta_exceeds_cap(self):
-        # window=1000s, cap=0.14. Make key 0 daily-capped by rising it past the
-        # cap, then set key 0's *absolute* usage BELOW key 1's. If the cap works,
-        # the capped key 0 is skipped and the higher-usage key 1 is chosen.
-        times = [1000.0]
-
-        def fake_clock():
-            return times[0]
-
-        pool = self._pool(["aaa", "bbb"], {0: 0.10, 1: 0.50},
-                          cap=0.14, window=1000, clock=fake_clock)
-        pool.refresh_usage()
-        # Rise key 0 from 0.10 to 0.25 -> delta 0.15 > cap -> daily-capped.
-        pool._usage.mapping[0] = 0.25
-        times[0] = 1100.0
-        pool.refresh_usage()
-        snap = pool.snapshot()
-        self.assertTrue(snap["keys"][0]["daily_capped"])
-        self.assertFalse(snap["keys"][1]["daily_capped"])
-        # Now make the capped key 0 the lowest-usage key (0.25 < 0.50). A naive
-        # least-used pick would choose key 0; the cap must force key 1 instead.
-        index, _ = pool.acquire()
-        self.assertEqual(index, 1)  # key 0 capped despite lower absolute usage
-        os.unlink(pool._path)
-
-    def test_daily_cap_unlocks_when_oldest_sample_rolls_out(self):
-        # window=1000s, cap=0.14. Drive usage 0.10 -> 0.25 (cap it), then advance
-        # time past the window and drop usage so the rolling delta < cap.
-        times = [1000.0]
-
-        def fake_clock():
-            return times[0]
-
-        pool = self._pool(["aaa", "bbb"], {0: 0.10, 1: 0.05},
-                          cap=0.14, window=1000, clock=fake_clock)
-        pool.refresh_usage()
-        pool._usage.mapping[0] = 0.25
-        times[0] = 1100.0
-        pool.refresh_usage()
-        self.assertTrue(pool.snapshot()["keys"][0]["daily_capped"])
-        # advance past window, set usage so the in-window delta is now < cap
-        times[0] = 2100.0  # the 0.10 sample at t=1000 is now outside the window
-        pool._usage.mapping[0] = 0.20  # delta from 0.25->0.20 is negative
-        pool.refresh_usage()
-        self.assertFalse(pool.snapshot()["keys"][0]["daily_capped"])
-        os.unlink(pool._path)
-
-    def test_all_keys_capped_hard_blocks(self):
-        # NEW behavior: when all active keys are daily-capped, acquire returns
-        # (None, None) so with_rotation raises 503 — the cap actually enforces
-        # pacing instead of falling back to a capped key.
-        times = [1000.0]
-
-        def fake_clock():
-            return times[0]
-
-        pool = self._pool(["aaa", "bbb"], {0: 0.10, 1: 0.20},
-                          cap=0.05, window=1000, clock=fake_clock)
-        pool.refresh_usage()
-        pool._usage.mapping[0] = 0.20  # delta 0.10 > cap 0.05 -> cap key 0
-        pool._usage.mapping[1] = 0.40  # delta 0.20 > cap 0.05 -> cap key 1
-        times[0] = 1100.0
-        pool.refresh_usage()
-        snap = pool.snapshot()
-        self.assertTrue(snap["keys"][0]["daily_capped"])
-        self.assertTrue(snap["keys"][1]["daily_capped"])
-        index, key = pool.acquire()
-        self.assertIsNone(key)  # hard-block: no key served when all capped
-        self.assertIsNone(index)
-        os.unlink(pool._path)
-
-    def test_usage_fetch_failure_does_not_break_routing_over_http(self):
-        # Real UsageClient against an invalid upstream: refresh_usage swallows
-        # the error, usage stays unknown, acquire falls back to round-robin and
-        # the request still succeeds through the normal exhaustion path.
-        behaviors = {
-            "ollama-aaa": ("ok", None),
-        }
-        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa"])
-        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        port = server.server_address[1]
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            conn.request("POST", "/v1/messages",
-                         json.dumps({"model": "claude-sonnet-4-6", "max_tokens": 8,
-                                     "messages": [{"role": "user", "content": "hi"}]}),
-                         {"Authorization": "Bearer test-gateway-key",
-                          "Content-Type": "application/json"})
-            resp = conn.getresponse()
-            resp.read()
-            conn.close()
-            self.assertEqual(resp.status, 200)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-            os.unlink(app._keys_path)
-
-    def test_usage_endpoint_exposes_usage_and_cap_state(self):
-        app = RotationAppMixin.make_app({"ollama-aaa": ("ok", None)}, ["ollama-aaa"])
-        # inject a fake usage client so /usage has deterministic data
-        app.pool.usage_client = FakeUsageClient({0: 0.17})
-        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        port = server.server_address[1]
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            conn.request("GET", "/usage",
-                         headers={"Authorization": "Bearer test-gateway-key"})
-            resp = conn.getresponse()
-            body = json.loads(resp.read())
-            conn.close()
-            self.assertEqual(resp.status, 200)
-            self.assertEqual(body["total"], 1)
-            self.assertAlmostEqual(body["keys"][0]["weekly_usage"], 0.17)
-            self.assertFalse(body["keys"][0]["daily_capped"])
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-            os.unlink(app._keys_path)
-
-
-class DynamicCapTests(unittest.TestCase):
-    """Tests for the per-key dynamic daily cap and reset-anchor self-correction."""
-
-    def _pool(self, keys, mapping, resets=None, cap_min=0.02, cap_max=0.5,
-              fallback=0.14, window=24 * 3600, clock=None, wall_clock=None,
-              auto_advance=True):
-        fd, path = tempfile.mkstemp(suffix=".txt")
-        with os.fdopen(fd, "w") as handle:
-            handle.write("\n".join(keys) + "\n")
-        resets_path = ""
-        if resets is not None:
-            fd2, resets_path = tempfile.mkstemp(suffix=".json")
-            with os.fdopen(fd2, "w") as handle:
-                json.dump({str(k): v for k, v in resets.items()}, handle)
-        cfg = gateway.Config.__new__(gateway.Config)
-        cfg.keys_file = path
-        cfg.ollama_api_key = ""
-        cfg.key_cooldown_seconds = 3600
-        cfg.usage_poll_seconds = 60
-        cfg.daily_usage_window_seconds = window
-        cfg.max_daily_usage_fraction = fallback
-        cfg.resets_file = resets_path
-        cfg.samples_file = ""
-        cfg.baseline_file = ""
-        cfg.daily_reset_tz = ""
-        cfg.dynamic_cap_min = cap_min
-        cfg.dynamic_cap_max = cap_max
-        cfg.reset_auto_advance = auto_advance
-        usage = FakeUsageClient(mapping)
-        if wall_clock is not None:
-            anchor = gateway.ResetAnchor(cfg, clock=wall_clock)
-        else:
-            anchor = gateway.ResetAnchor(cfg)
-        # Tests that drive time (clock) want the usage-sample wall clock to
-        # follow the same fake clock so sample aging works deterministically.
-        sample_clock = wall_clock if wall_clock is not None else clock
-        kwargs = {"usage_client": usage, "reset_anchor": anchor}
-        if sample_clock is not None:
-            kwargs["wall_clock"] = sample_clock
-        if clock is not None:
-            kwargs["clock"] = clock
-        pool = gateway.KeyPool(cfg, **kwargs)
-        pool._path = path
-        pool._resets_path = resets_path
-        pool._usage = usage
-        pool._anchor = anchor
-        return pool
-
-    def _cleanup(self, pool):
-        os.unlink(pool._path)
-        if pool._resets_path:
-            os.unlink(pool._resets_path)
-
-    def test_dynamic_cap_fresh_week_matches_fixed(self):
-        # remaining ~1.0, days_left=6 (ceil of exactly 6 days) -> 1.0/6 ~ 0.167
-        wall = [1786387200.0]  # arbitrary "now"
-        reset_iso = _iso_days_ahead(wall[0], 6)
-        pool = self._pool(["aaa"], {0: 0.0}, resets={0: reset_iso},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        cap = pool.dynamic_cap[0]
-        self.assertAlmostEqual(cap, 1.0 / 6, places=2)
-        self._cleanup(pool)
-
-    def test_dynamic_cap_your_example_90pct_remaining_2_days(self):
-        # remaining 0.90, days_left=2 (Ollama shows "2 days") -> 0.90/2 = 0.45
-        wall = [1786387200.0]
-        reset_iso = _iso_days_ahead(wall[0], 2)
-        pool = self._pool(["aaa"], {0: 0.10}, resets={0: reset_iso},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        self.assertAlmostEqual(pool.dynamic_cap[0], 0.45, places=2)
-        self._cleanup(pool)
-
-    def test_dynamic_cap_tightens_late_in_week_low_remaining(self):
-        # remaining 0.10, days_left=5 -> 0.10/6 ~ 0.0167 -> clamped to MIN 0.02
-        wall = [1786387200.0]
-        reset_iso = _iso_days_ahead(wall[0], 5)
-        pool = self._pool(["aaa"], {0: 0.90}, resets={0: reset_iso},
-                          cap_min=0.02, wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        self.assertEqual(pool.dynamic_cap[0], 0.02)  # clamped to min
-        self._cleanup(pool)
-
-    def test_dynamic_cap_final_hours_opens_up(self):
-        # days_left=0 (reset imminent), remaining 0.40 -> 0.40/1 = 0.40
-        wall = [1786387200.0]
-        reset_iso = _iso_days_ahead(wall[0], 0)  # reset is "today"
-        pool = self._pool(["aaa"], {0: 0.60}, resets={0: reset_iso},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        self.assertAlmostEqual(pool.dynamic_cap[0], 0.40, places=2)
-        self._cleanup(pool)
-
-    def test_dynamic_cap_clamps_to_max(self):
-        # remaining 1.0, days_left=0 -> 1.0/1 = 1.0 -> clamped to MAX 0.5
-        wall = [1786387200.0]
-        reset_iso = _iso_days_ahead(wall[0], 0)
-        pool = self._pool(["aaa"], {0: 0.0}, resets={0: reset_iso},
-                          cap_max=0.5, wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        self.assertEqual(pool.dynamic_cap[0], 0.5)
-        self._cleanup(pool)
-
-    def test_no_anchor_falls_back_to_fixed_cap(self):
-        # no resets.json -> dynamic cap = the fixed fallback 0.14
-        pool = self._pool(["aaa", "bbb"], {0: 0.50, 1: 0.10})  # no resets arg
-        pool.refresh_usage()
-        self.assertEqual(pool.dynamic_cap[0], 0.14)
-        self.assertEqual(pool.dynamic_cap[1], 0.14)
-        self._cleanup(pool)
-
-    def test_dynamic_cap_locks_when_delta_exceeds_per_key_cap(self):
-        # key 0: remaining 0.90, days_left 2 -> cap 0.30. Raise usage by 0.35
-        # (> 0.30) -> daily-capped. key 1: remaining 0.95, days_left 2 -> cap
-        # 0.317; raise by only 0.10 -> NOT capped. Proves the cap is per-key
-        # and dynamic, not the fixed 0.14.
-        wall = [1786387200.0]
-        reset_iso = _iso_days_ahead(wall[0], 2)
-        pool = self._pool(["aaa", "bbb"], {0: 0.10, 1: 0.05},
-                          resets={0: reset_iso, 1: reset_iso},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        # now bump both usages past/at their caps
-        pool._usage.mapping[0] = 0.45  # delta 0.35 > cap 0.30 -> cap key 0
-        pool._usage.mapping[1] = 0.15  # delta 0.10 < cap 0.317 -> leave key 1
-        wall[0] += 100.0
-        pool.refresh_usage()
-        snap = pool.snapshot()
-        self.assertTrue(snap["keys"][0]["daily_capped"])
-        self.assertFalse(snap["keys"][1]["daily_capped"])
-        self._cleanup(pool)
-
-    def test_reset_anchor_self_corrects_on_early_rolloff(self):
-        # Seed reset 6 days out. Observe usage drop BEFORE the anchor -> anchor
-        # pulled to now+7d (auto-advance). The saved file should reflect it.
-        wall = [1786387200.0]
-        reset_iso = _iso_days_ahead(wall[0], 6)
-        pool = self._pool(["aaa"], {0: 0.50}, resets={0: reset_iso},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        pool._usage.mapping[0] = 0.20  # drop -> rolloff detected
-        pool.refresh_usage()
-        new_iso = pool._anchor.anchor_iso(0)
-        # new anchor should be ~7 days from now, not the original 6
-        self.assertIsNotNone(new_iso)
-        self.assertNotEqual(new_iso, reset_iso)
-        self._cleanup(pool)
-
-    def test_reset_anchor_nudges_forward_when_reset_missed(self):
-        # Seed reset in the PAST (already passed) but usage has NOT dropped ->
-        # anchor pushed +1 day each observe.
-        wall = [1786387200.0]
-        past_iso = _iso_days_ahead(wall[0], -1)  # 1 day ago
-        pool = self._pool(["aaa"], {0: 0.50}, resets={0: past_iso},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        # usage unchanged (0.50) -> anchor should move +1 day from the past anchor
-        new_iso = pool._anchor.anchor_iso(0)
-        self.assertIsNotNone(new_iso)
-        self.assertNotEqual(new_iso, past_iso)
-        self._cleanup(pool)
-
-    def test_reset_anchor_advances_on_rolloff_at_anchor(self):
-        # Reset is "now" (days_left 0) and usage drops -> anchor advances +7d.
-        wall = [1786387200.0]
-        now_iso = _iso_days_ahead(wall[0], 0)
-        pool = self._pool(["aaa"], {0: 0.50}, resets={0: now_iso},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        pool._usage.mapping[0] = 0.10  # drop right at the anchor
-        pool.refresh_usage()
-        new_iso = pool._anchor.anchor_iso(0)
-        # should be ~7 days ahead now
-        self.assertIsNotNone(new_iso)
-        self._cleanup(pool)
-
-    def test_snapshot_exposes_dynamic_fields(self):
-        wall = [1786387200.0]
-        reset_iso = _iso_days_ahead(wall[0], 6)
-        pool = self._pool(["aaa"], {0: 0.20}, resets={0: reset_iso},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        snap = pool.snapshot()
-        k = snap["keys"][0]
-        self.assertEqual(k["days_left"], 6)
-        self.assertAlmostEqual(k["remaining"], 0.80, places=2)
-        self.assertAlmostEqual(k["daily_cap"], 0.80 / 6, places=2)
-        self.assertEqual(k["reset_at"], reset_iso)
-        self._cleanup(pool)
+class FakeUsage:
+    """Stands in for UsageClient: returns whatever weekly usage the test sets."""
+
+    def __init__(self, usage=None):
+        self.usage = usage
+
+    def get(self):
+        return self.usage
+
+
+def iso_ahead(now, **delta):
+    """ISO-8601 UTC timestamp `delta` from epoch `now`."""
+    target = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    return (target + datetime.timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class BudgetTestCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.now = 1786363200.0  # 2026-08-10 12:00 UTC, so "today" has room
+        self.config = TestConfig()
+        self.config.reset_file = os.path.join(self.dir, "reset.json")
+        self.config.baseline_file = os.path.join(self.dir, "daily-usage.json")
+        self.usage = FakeUsage()
+
+    def seed_reset(self, **delta):
+        iso = iso_ahead(self.now, **delta)
+        with open(self.config.reset_file, "w") as handle:
+            json.dump({"reset_at": iso}, handle)
+        return iso
+
+    def make_budget(self):
+        clock = lambda: self.now
+        anchor = gateway.ResetAnchor(self.config, clock=clock)
+        return gateway.UsageBudget(
+            self.config, usage_client=self.usage, reset_anchor=anchor, wall_clock=clock)
+
+    def spend(self, budget, usage, **later):
+        self.usage.usage = usage
+        self.now += datetime.timedelta(**later).total_seconds()
+        budget.refresh()
+        return budget.snapshot()
+
+
+class DailyCapTests(BudgetTestCase):
+    def test_no_anchor_uses_fixed_cap(self):
+        self.assertEqual(self.spend(self.make_budget(), 0.50)["daily_cap"], 0.14)
+
+    def test_fresh_week(self):
+        self.seed_reset(days=6)
+        self.assertAlmostEqual(self.spend(self.make_budget(), 0.0)["daily_cap"], 1 / 6)
+
+    def test_90_percent_left_with_2_days(self):
+        self.seed_reset(days=2)
+        self.assertAlmostEqual(self.spend(self.make_budget(), 0.10)["daily_cap"], 0.45)
+
+    def test_clamps_to_min(self):
+        self.seed_reset(days=6)
+        self.assertEqual(self.spend(self.make_budget(), 0.95)["daily_cap"], 0.02)
+
+    def test_clamps_to_max(self):
+        self.seed_reset(hours=3)
+        self.assertEqual(self.spend(self.make_budget(), 0.0)["daily_cap"], 0.5)
+
+    def test_final_hours_open_up_the_rest(self):
+        self.seed_reset(hours=3)
+        self.assertAlmostEqual(self.spend(self.make_budget(), 0.60)["daily_cap"], 0.40)
 
     def test_days_left_rounds_up_to_match_ollama(self):
-        # 5 days 5 hours until reset -> Ollama shows "6 days"; gateway must too.
-        # (Reproduces the real 2026-08-17 19:20 -> 2026-08-23 case: 5.19 days.)
-        wall = [1786387200.0]
-        reset_iso = _iso_days_ahead(wall[0], 5)  # exactly 5 days
-        # nudge the reset 5 hours forward so true time left = 5.21 days
-        import datetime as _dt
-        adjusted = _dt.datetime.utcfromtimestamp(
-            wall[0] + 5 * 86400 + 5 * 3600).strftime("%Y-%m-%dT%H:%M:%SZ")
-        pool = self._pool(["aaa"], {0: 0.20}, resets={0: adjusted},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        snap = pool.snapshot()
-        # ceil(5.21) = 6 -> matches Ollama's "6 days", not floor's "5"
-        self.assertEqual(snap["keys"][0]["days_left"], 6)
-        self.assertAlmostEqual(snap["keys"][0]["daily_cap"], 0.80 / 6, places=2)
-        self._cleanup(pool)
+        self.seed_reset(days=5, hours=5)
+        self.assertEqual(self.spend(self.make_budget(), 0.20)["days_left"], 6)
 
-    def test_daily_usage_samples_survive_restart(self):
-        # The "today" counter (daily_usage_delta) must survive a gateway restart.
-        # Build a pool with baseline persistence, accumulate usage, then
-        # construct a fresh pool reading the same baseline_file (simulating a
-        # restart) and confirm the baseline + delta are preserved.
-        fd, path = tempfile.mkstemp(suffix=".txt")
-        with os.fdopen(fd, "w") as h:
-            h.write("aaa\nbbb\n")
-        fd2, samples_path = tempfile.mkstemp(suffix=".json"); os.close(fd2)
-        fd3, resets_path = tempfile.mkstemp(suffix=".json")
-        with os.fdopen(fd3, "w") as h:
-            json.dump({"0": _iso_days_ahead(1786387200.0, 6),
-                       "1": _iso_days_ahead(1786387200.0, 6)}, h)
-        fd4, baseline_path = tempfile.mkstemp(suffix=".json"); os.close(fd4)
-        wall = [1786387200.0]
-        cfg = gateway.Config.__new__(gateway.Config)
-        cfg.keys_file = path; cfg.ollama_api_key = ""; cfg.key_cooldown_seconds = 3600
-        cfg.usage_poll_seconds = 60; cfg.daily_usage_window_seconds = 24 * 3600
-        cfg.max_daily_usage_fraction = 0.14; cfg.resets_file = resets_path
-        cfg.samples_file = samples_path; cfg.baseline_file = baseline_path
-        cfg.daily_reset_tz = ""; cfg.dynamic_cap_min = 0.02
-        cfg.dynamic_cap_max = 0.5; cfg.reset_auto_advance = True
-        usage = FakeUsageClient({0: 0.10, 1: 0.10})
-        anchor = gateway.ResetAnchor(cfg, clock=lambda: wall[0])
-        pool = gateway.KeyPool(cfg, usage_client=usage, reset_anchor=anchor,
-                               clock=lambda: wall[0], wall_clock=lambda: wall[0])
-        pool.refresh_usage()  # seeds baseline at 0.10/0.10
-        usage.mapping[0] = 0.18  # +0.08 today
-        usage.mapping[1] = 0.15  # +0.05 today
-        wall[0] += 3600
-        pool.refresh_usage()
-        before = pool.snapshot()
-        self.assertAlmostEqual(before["keys"][0]["daily_usage_delta"], 0.08, places=3)
-        # Simulate a restart: brand-new KeyPool reading the same baseline_file.
-        wall[0] += 60  # one minute later, same calendar day
-        anchor2 = gateway.ResetAnchor(cfg, clock=lambda: wall[0])
-        pool2 = gateway.KeyPool(cfg, usage_client=FakeUsageClient(usage.mapping),
-                                reset_anchor=anchor2,
-                                clock=lambda: wall[0], wall_clock=lambda: wall[0])
-        pool2.refresh_usage()  # populate latest_usage; baseline already loaded
-        after = pool2.snapshot()
-        # Baseline reloaded -> daily_delta preserved across the "restart"
-        self.assertAlmostEqual(after["keys"][0]["daily_usage_delta"], 0.08, places=3)
-        self.assertAlmostEqual(after["keys"][1]["daily_usage_delta"], 0.05, places=3)
-        os.unlink(path); os.unlink(samples_path); os.unlink(resets_path)
-        if os.path.exists(baseline_path): os.unlink(baseline_path)
+    def test_cap_blocks_and_midnight_unblocks(self):
+        budget = self.make_budget()
+        self.spend(budget, 0.10)
+        budget.check()
+        self.assertTrue(self.spend(budget, 0.25, minutes=5)["daily_capped"])
+        with self.assertRaises(gateway.GatewayError) as caught:
+            budget.check()
+        self.assertEqual(caught.exception.error_type, "daily_budget_reached")
+        snap = self.spend(budget, 0.25, hours=12)  # past midnight UTC
+        self.assertFalse(snap["daily_capped"])
+        self.assertEqual(snap["daily_usage"], 0.0)
+        budget.check()
 
-    def test_daily_delta_resets_at_local_midnight(self):
-        # A new calendar day -> baseline re-seeds to current usage, delta -> 0.
-        wall = [1786387200.0]
-        pool = self._pool(["aaa"], {0: 0.20}, resets={0: _iso_days_ahead(wall[0], 6)},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()                 # baseline 0.20
-        pool._usage.mapping[0] = 0.35         # +0.15 today
-        wall[0] += 3 * 3600                  # 3h later, same day
-        pool.refresh_usage()
-        self.assertAlmostEqual(pool.snapshot()["keys"][0]["daily_usage_delta"], 0.15, places=3)
-        # Advance past local midnight (next calendar day). First refresh of the
-        # new day seeds the baseline at the current usage (0.35), delta = 0.
-        wall[0] += 26 * 3600
-        pool.refresh_usage()
-        self.assertAlmostEqual(pool.snapshot()["keys"][0]["daily_usage_delta"], 0.0, places=3)
-        # Now spend a bit on the new day -> delta reflects only new-day spend.
-        pool._usage.mapping[0] = 0.36
-        wall[0] += 60
-        pool.refresh_usage()
-        snap = pool.snapshot()
-        self.assertAlmostEqual(snap["keys"][0]["daily_usage_delta"], 0.01, places=3)
-        self._cleanup(pool)
+    def test_below_cap_is_not_blocked(self):
+        budget = self.make_budget()
+        self.spend(budget, 0.10)
+        snap = self.spend(budget, 0.20, minutes=5)
+        self.assertAlmostEqual(snap["daily_usage"], 0.10)
+        self.assertFalse(snap["daily_capped"])
+        budget.check()
 
-    def test_hard_cap_blocks_key_when_delta_exceeds_cap(self):
-        # delta >= cap -> key is daily_capped and acquire skips it.
-        # No reset anchor -> cap falls back to MAX_DAILY_USAGE_FRACTION (0.02).
-        wall = [1786387200.0]
-        pool = self._pool(["aaa", "bbb"], {0: 0.10, 1: 0.10},
-                          fallback=0.02, wall_clock=lambda: wall[0])
-        pool.refresh_usage()  # baseline 0.10/0.10, cap = 0.02
-        pool._usage.mapping[0] = 0.20  # +0.10 > 0.02 cap -> capped
-        pool._usage.mapping[1] = 0.11  # +0.01 < 0.02 -> not capped
-        wall[0] += 60
-        pool.refresh_usage()
-        snap = pool.snapshot()
-        self.assertTrue(snap["keys"][0]["daily_capped"])
-        self.assertFalse(snap["keys"][1]["daily_capped"])
-        index, _ = pool.acquire()
-        self.assertEqual(index, 1)  # routes to the uncapped key
-        self._cleanup(pool)
+    def test_rolloff_never_gives_negative_usage(self):
+        budget = self.make_budget()
+        self.spend(budget, 0.40)
+        self.spend(budget, 0.50, minutes=5)
+        self.assertEqual(self.spend(budget, 0.10, minutes=5)["daily_usage"], 0.0)
 
-    def test_rolloff_reseeds_baseline_and_delta_not_negative(self):
-        # weekly usage drops (rolloff) -> baseline re-seeds, delta never negative.
-        wall = [1786387200.0]
-        pool = self._pool(["aaa"], {0: 0.40}, resets={0: _iso_days_ahead(wall[0], 6)},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()  # baseline 0.40
-        pool._usage.mapping[0] = 0.50; wall[0] += 100; pool.refresh_usage()
-        self.assertGreater(pool.snapshot()["keys"][0]["daily_usage_delta"], 0.0)
-        # Rolloff: usage drops well below baseline
-        pool._usage.mapping[0] = 0.10; wall[0] += 100; pool.refresh_usage()
-        snap = pool.snapshot()
-        self.assertAlmostEqual(snap["keys"][0]["daily_usage_delta"], 0.0, places=3)  # re-seeded
-        self._cleanup(pool)
+    def test_restart_keeps_todays_usage(self):
+        self.spend(self.make_budget(), 0.10)
+        snap = self.spend(self.make_budget(), 0.18, hours=1)
+        self.assertAlmostEqual(snap["daily_usage"], 0.08)
 
-    def test_snapshot_exposes_hours_until_reset(self):
-        # /usage should include hours_until_daily_reset and hours_until_weekly_reset.
-        wall = [1786387200.0]
-        pool = self._pool(["aaa"], {0: 0.20}, resets={0: _iso_days_ahead(wall[0], 6)},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        snap = pool.snapshot()
-        k = snap["keys"][0]
-        self.assertIsNotNone(k["hours_until_daily_reset"])
-        self.assertIsNotNone(k["hours_until_weekly_reset"])
-        # Weekly reset is ~6 days away -> ~144 hours (ceil of 6 days).
-        self.assertGreater(k["hours_until_weekly_reset"], 120)
-        self.assertLess(k["hours_until_weekly_reset"], 170)
-        # Daily reset is within the next 24h.
-        self.assertGreater(k["hours_until_daily_reset"], 0)
-        self.assertLessEqual(k["hours_until_daily_reset"], 24)
-        self._cleanup(pool)
+    def test_restart_on_another_day_starts_fresh(self):
+        self.spend(self.make_budget(), 0.10)
+        self.assertEqual(self.spend(self.make_budget(), 0.18, days=1)["daily_usage"], 0.0)
+
+    def test_corrupt_files_are_ignored(self):
+        for path in (self.config.reset_file, self.config.baseline_file):
+            for content in ("not json", "[1, 2]", '{"date": 5, "usage": "x", "reset_at": 3}'):
+                with open(path, "w") as handle:
+                    handle.write(content)
+                self.assertEqual(self.spend(self.make_budget(), 0.10)["daily_cap"], 0.14)
+
+    def test_unknown_usage_does_not_block(self):
+        budget = self.make_budget()
+        budget.refresh()
+        budget.check()
+        self.assertIsNone(budget.snapshot()["weekly_usage"])
+
+    def test_snapshot_fields(self):
+        reset = self.seed_reset(days=6)
+        snap = self.spend(self.make_budget(), 0.20)
+        self.assertEqual(snap["status"], "active")
+        self.assertEqual(snap["reset_at"], reset)
+        self.assertAlmostEqual(snap["remaining"], 0.80)
+        self.assertEqual(snap["hours_until_weekly_reset"], 144.0)
+        self.assertEqual(snap["hours_until_daily_reset"], 12.0)
+        self.assertNotIn(self.config.ollama_api_key, json.dumps(snap))
 
 
-def _iso_days_ahead(epoch_now, days):
-    """Return an ISO-8601 UTC timestamp `days` from epoch_now."""
-    import datetime as _dt
-    target = _dt.datetime.utcfromtimestamp(epoch_now + days * 86400)
-    return target.strftime("%Y-%m-%dT%H:%M:%SZ")
+class ResetAnchorTests(BudgetTestCase):
+    def saved(self):
+        with open(self.config.reset_file) as handle:
+            return json.load(handle)["reset_at"]
+
+    def test_early_rolloff_pulls_anchor_forward(self):
+        self.seed_reset(days=6)
+        budget = self.make_budget()
+        self.spend(budget, 0.50)
+        self.spend(budget, 0.20)
+        self.assertEqual(self.saved(), iso_ahead(self.now, days=7))
+
+    def test_missed_reset_moves_one_day(self):
+        self.seed_reset(days=-1, hours=-1)
+        self.spend(self.make_budget(), 0.50)
+        self.assertEqual(self.saved(), iso_ahead(self.now, hours=-1))
+
+    def test_rolloff_at_anchor_advances_a_week(self):
+        self.seed_reset(hours=1)
+        budget = self.make_budget()
+        self.spend(budget, 0.50)
+        self.spend(budget, 0.10, hours=1)
+        self.assertEqual(self.saved(), iso_ahead(self.now, days=7))
+
+
+class QuotaCooldownTests(BudgetTestCase):
+    def test_pauses_until_cooldown_is_over(self):
+        budget = self.make_budget()
+        budget.mark_exhausted(429, "quota exceeded")
+        snap = budget.snapshot()
+        self.assertEqual(snap["status"], "exhausted")
+        self.assertEqual(snap["cooldown_until"], self.now + 300)
+        self.assertEqual(snap["last_error"], {"status": 429, "snippet": "quota exceeded"})
+        with self.assertRaises(gateway.GatewayError) as caught:
+            budget.check()
+        self.assertEqual(caught.exception.error_type, "quota_exhausted")
+        self.now += 301
+        budget.check()
+        self.assertEqual(budget.snapshot()["status"], "active")
+        self.assertIsNone(budget.snapshot()["last_error"])
+
+
+class ConfigTests(unittest.TestCase):
+    def test_requires_an_ollama_key(self):
+        with mock.patch.dict(os.environ, {"OLLAMA_API_KEY": ""}):
+            with self.assertRaises(gateway.GatewayError) as caught:
+                gateway.Config()
+        self.assertEqual(caught.exception.error_type, "configuration_error")
+
+
+class SingleKeyTests(unittest.TestCase):
+    """Every upstream request must use the one configured key."""
+
+    def test_all_upstream_calls_use_the_configured_key(self):
+        seen = []
+
+        def fake_urlopen(request, timeout=None):
+            seen.append((request.full_url.rsplit("/api/", 1)[1], request.get_header("Authorization")))
+            return io.BytesIO(json.dumps(
+                {"models": [], "limits": {"weekly": {"usage": 0.3}}}).encode() + b"\n")
+
+        config = TestConfig()
+        with mock.patch.object(gateway, "urlopen", fake_urlopen):
+            client = gateway.OllamaClient(config)
+            client.list_models()
+            client.chat({})
+            list(client.chat_stream({}))
+            self.assertEqual(gateway.UsageClient(config, opener=fake_urlopen).get(), 0.3)
+        self.assertEqual([path for path, _ in seen], ["tags", "chat", "chat", "usage"])
+        self.assertEqual({auth for _, auth in seen}, {"Bearer test-ollama-key"})
+
+
+class UsageClientTests(unittest.TestCase):
+    def test_caches_and_keeps_last_value_on_error(self):
+        now = [0.0]
+        replies = [0.3, OSError("down"), 0.4]
+
+        def opener(request, timeout=None):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return io.BytesIO(json.dumps({"limits": {"weekly": {"usage": reply}}}).encode())
+
+        client = gateway.UsageClient(TestConfig(), clock=lambda: now[0], opener=opener)
+        self.assertEqual(client.get(), 0.3)
+        self.assertEqual(client.get(), 0.3)  # cached, no second request
+        self.assertEqual(len(replies), 2)
+        now[0] += 61
+        self.assertEqual(client.get(), 0.3)  # upstream down -> last value
+        now[0] += 61
+        self.assertEqual(client.get(), 0.4)
+
+    def test_failing_endpoint_is_not_asked_on_every_poll(self):
+        now = [0.0]
+        timeouts = []
+
+        def opener(request, timeout=None):
+            timeouts.append(timeout)
+            raise OSError("down")
+
+        client = gateway.UsageClient(TestConfig(), clock=lambda: now[0], opener=opener)
+        for _ in range(10):  # the menu-bar app polls every 5 s
+            self.assertIsNone(client.get())
+            now[0] += 5
+        self.assertEqual(len(timeouts), 1)
+        self.assertLess(timeouts[0], 4)  # the app gives up after 4 s
+
+
+class FailingClient(FakeClient):
+    """FakeClient that raises the given upstream error until it is cleared."""
+
+    def __init__(self, status, message):
+        super().__init__()
+        self.error = gateway.GatewayError(status, message, "upstream_api_error")
+        self.calls = 0
+
+    def chat(self, body):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return super().chat(body)
+
+    def chat_stream(self, body):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return super().chat_stream(body)
+
+
+class BudgetHTTPTests(unittest.TestCase):
+    def serve(self, client, usage=None):
+        app = gateway.GatewayApp(TestConfig(), client=client, usage_client=FakeUsage(usage))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.addCleanup(stop)
+        self.port = server.server_address[1]
+        return app
+
+    def request(self, method, path, payload=None, key="test-gateway-key"):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        body = json.dumps(payload) if payload is not None else None
+        connection.request(method, path, body=body, headers={
+            "Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        response = connection.getresponse()
+        data = json.loads(response.read())
+        connection.close()
+        return response.status, data
+
+    def message(self, stream=False):
+        return self.request("POST", "/v1/messages", {
+            "model": "claude-sonnet-4-6", "max_tokens": 8, "stream": stream,
+            "messages": [{"role": "user", "content": "hi"}]})
+
+    def test_quota_error_pauses_requests(self):
+        for stream in (False, True):
+            client = FailingClient(429, "too many requests")
+            self.serve(client)
+            for _ in range(2):
+                status, data = self.message(stream)
+                self.assertEqual(status, 503)
+                self.assertEqual(data["error"]["type"], "quota_exhausted")
+            self.assertEqual(client.calls, 1)  # second request never reached Ollama
+
+    def test_quota_text_in_4xx_pauses_requests(self):
+        client = FailingClient(403, "weekly usage limit reached")
+        self.serve(client)
+        self.assertEqual(self.message()[1]["error"]["type"], "quota_exhausted")
+
+    def test_other_errors_pass_through_without_a_pause(self):
+        client = FailingClient(400, "context length limit exceeded")
+        self.serve(client)
+        self.assertEqual(self.message()[0], 400)
+        client.error = None
+        self.assertEqual(self.message()[0], 200)
+
+    def test_daily_cap_blocks_before_reaching_ollama(self):
+        client = FailingClient(500, "unused")
+        client.error = None
+        app = self.serve(client, usage=0.10)
+        self.assertEqual(self.message()[0], 200)
+        app.budget.usage_client.usage = 0.30
+        status, data = self.message()
+        self.assertEqual(status, 503)
+        self.assertEqual(data["error"]["type"], "daily_budget_reached")
+        self.assertEqual(client.calls, 1)
+
+    def test_unknown_usage_still_serves_requests(self):
+        self.serve(FakeClient(), usage=None)
+        self.assertEqual(self.message()[0], 200)
+
+    def test_usage_endpoint(self):
+        self.serve(FakeClient(), usage=0.17)
+        status, data = self.request("GET", "/usage")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["weekly_usage"], 0.17)
+        self.assertEqual(data["status"], "active")
+        self.assertNotIn("keys", data)
+        self.assertEqual(self.request("GET", "/usage", key="wrong")[0], 401)
+
+    def test_old_key_endpoints_are_gone(self):
+        self.serve(FakeClient())
+        self.assertEqual(self.request("GET", "/keys")[0], 404)
+        self.assertEqual(self.request("POST", "/keys/reload", {})[0], 404)
 
 
 if __name__ == "__main__":

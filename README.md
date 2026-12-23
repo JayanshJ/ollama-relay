@@ -1,16 +1,18 @@
 # Ollama Cloud Gateway for Claude
 
 A local Anthropic-compatible gateway for [Ollama Cloud](https://ollama.com) with
-**multi-account key rotation, usage-aware routing, a dynamic daily-usage cap,
-and a macOS menu-bar monitor**. It lets Claude Code / Claude Desktop drive
-Ollama Cloud models through the Anthropic Messages API while spreading usage
-across multiple Ollama accounts so a single plan never gets burned in a few
-days.
+**a dynamic daily-usage cap and a macOS menu-bar monitor**. It lets Claude Code /
+Claude Desktop drive Ollama Cloud models through the Anthropic Messages API, and
+paces your usage so the weekly limit lasts the whole week.
+
+It works with **one Ollama account**. Ollama allows
+[one account per person](https://ollama.com/pricing), so the gateway takes a
+single API key and does not switch between accounts.
 
 ```text
 Claude (Anthropic Messages API)
       -> http://127.0.0.1:15721
-      -> protocol translation + key rotation + usage pacing
+      -> protocol translation + usage pacing
       -> https://ollama.com/api/chat
 ```
 
@@ -18,70 +20,51 @@ Ollama is not an Anthropic API endpoint, so `https://ollama.com` cannot be
 entered directly as a Claude gateway URL. Claude calls `/v1/messages`; Ollama
 expects `/api/chat`. `gateway.py` performs that translation for normal
 responses, streaming responses, images, and client-side tool calls — and adds
-the key-rotation / usage-pacing layer on top.
+a usage-pacing layer on top.
 
 ## Features
 
 - **Protocol translation** — Anthropic Messages API ↔ Ollama `/api/chat`,
   including streaming, images, and client-side tool calls.
-- **Multi-account key pool** — one Ollama key per line in
-  `~/.ollama-gateway/keys.txt`; the gateway rotates between them.
-- **Least-used routing** — reads each key's weekly usage fraction from
-  Ollama's `/api/usage` and routes new requests to the account with the most
-  headroom, so load spreads across accounts instead of burning the first one.
-- **Dynamic daily cap** — paces each account across the week:
+- **Dynamic daily cap** — paces your account across the week:
   `daily_cap = clamp(remaining / days_left, 0.02, 0.5)`, where `days_left` is
   rounded up to match Ollama's "N days remaining" display. Early in the week
   this is ~14 %/day; as the reset approaches the cap rises so leftover budget
-  gets spent, and it tightens when an account is running low. A key that
-  exceeds its cap over a rolling 24 h is parked (`daily-capped`) until the
-  oldest over-cap sample rolls out.
+  gets spent, and it tightens when the account is running low. Once today's
+  usage reaches the cap, requests get a clear 503 error until local midnight.
 - **Self-correcting reset anchor** — Ollama exposes no reset timestamp, so the
-  per-key reset is seeded in `~/.ollama-gateway/resets.json` and then
+  weekly reset is seeded in `~/.ollama-gateway/reset.json` and then
   auto-corrected from observed usage drops (early rolloff pulls the anchor
   forward; a missed reset nudges it +1 day; a confirmed reset auto-advances
   +7 days for a fixed weekly cadence).
-- **Exhaustion failover** — if Ollama still returns 402/429, the key is marked
-  exhausted and the next is tried (last line of defense under the usage cap).
-- **macOS menu-bar monitor** — a Swift app (`statusbar/`) showing each key's
-  weekly usage, today-vs-cap progress bars, days-left, and capped/cooldown
-  state, with a "Restart gateway" menu item.
+- **Quota cooldown** — if Ollama itself returns 402/429, the gateway stops
+  sending requests for a few minutes instead of hammering a used-up quota.
+- **macOS menu-bar monitor** — a Swift app (`statusbar/`) showing weekly usage,
+  a today-vs-cap progress bar, reset times, and capped/cooldown state, with a
+  "Restart gateway" menu item.
 - **Loopback-only, zero secrets exposed** — binds to `127.0.0.1`; the real
-  Ollama keys never leave the gateway and are never logged or returned to
+  Ollama key is only sent to Ollama and is never logged or returned to
   clients.
 
 ## Requirements
 
 - Python 3.9+ (the gateway is zero-dependency — stdlib only).
-- One or more Ollama Cloud API keys from <https://ollama.com/settings/keys>.
+- An Ollama Cloud API key from <https://ollama.com/settings/keys>.
 - macOS 11+ for the menu-bar app (optional).
 
 ## Configure
 
-1. **Keys** — put your Ollama keys in `~/.ollama-gateway/keys.txt`, one per line:
-
-   ```text
-   sk-ollama-aaaaaaaaaaaaaaaaaaaaaaaa
-   sk-ollama-bbbbbbbbbbbbbbbbbbbbbbbb
-   ```
-
-   ```sh
-   mkdir -p ~/.ollama-gateway
-   chmod 700 ~/.ollama-gateway
-   touch ~/.ollama-gateway/keys.txt
-   chmod 600 ~/.ollama-gateway/keys.txt
-   # (edit keys.txt with your editor of choice — never commit it)
-   ```
-
-2. **Gateway token + model routes** — copy `.env.example` to `.env` and edit:
+1. **Key, gateway token and model routes** — copy `.env.example` to `.env`,
+   make it readable only for you, and edit it (never commit it):
 
    ```sh
    cp .env.example .env
+   chmod 600 .env
    ```
 
    ```dotenv
-   OLLAMA_API_KEY=replace-with-your-ollama-api-key   # fallback only when keys.txt is empty
-   GATEWAY_API_KEY=ollama                            # local password Claude sends to the gateway
+   OLLAMA_API_KEY=replace-with-your-ollama-api-key
+   GATEWAY_API_KEY=ollama
    OLLAMA_SONNET_MODEL=kimi-k2.7-code
    OLLAMA_OPUS_MODEL=glm-5.2
    OLLAMA_HAIKU_MODEL=gpt-oss:20b
@@ -91,23 +74,33 @@ the key-rotation / usage-pacing layer on top.
    ```
 
    `GATEWAY_API_KEY` is **only a local gateway password**, not an Ollama key.
-   The real Ollama keys stay in `keys.txt` / `.env` and are added only to
-   requests the gateway sends upstream.
+   The real Ollama key stays in `.env` and is added only to requests the gateway
+   sends upstream.
 
-3. **(Optional) Reset anchors** — to enable the dynamic daily cap, seed
-   `~/.ollama-gateway/resets.json` with each key's next weekly-limit reset
-   time (ISO-8601 UTC). The gateway self-corrects these from observed usage, so
-   an approximate date is fine:
+2. **(Optional) Reset anchor** — to enable the dynamic daily cap, seed
+   `~/.ollama-gateway/reset.json` with your next weekly-limit reset time
+   (ISO-8601 UTC). The gateway self-corrects it from observed usage, so an
+   approximate date is fine:
 
    ```json
-   {
-     "0": "2026-08-23T00:00:00Z",
-     "1": "2026-08-23T00:00:00Z"
-   }
+   {"reset_at": "2026-08-23T00:00:00Z"}
    ```
 
-   With no `resets.json`, the daily cap falls back to the fixed
+   Without `reset.json`, the daily cap falls back to the fixed
    `MAX_DAILY_USAGE_FRACTION` (0.14).
+
+### Upgrading from an older version
+
+Older versions read several keys from `~/.ollama-gateway/keys.txt` and rotated
+between them. That is gone: put your one key into `.env` as `OLLAMA_API_KEY`,
+then delete `keys.txt`. `resets.json`, `usage-samples.json` and
+`daily-baseline.json` are no longer read either, and `GET /keys` and
+`POST /keys/reload` were replaced by `GET /usage`.
+
+Changed settings: `KEY_COOLDOWN_SECONDS` is now `QUOTA_COOLDOWN_SECONDS` (default
+300 instead of 3600), `OLLAMA_RESETS_FILE` is now `OLLAMA_RESET_FILE`, and the
+default `EXHAUSTED_BODY_PATTERNS` is narrower. With no second key to fall back
+to, any 402/429 from Ollama pauses all requests until the cooldown is over.
 
 ## Run
 
@@ -127,7 +120,7 @@ List the Claude-compatible model aliases:
 curl http://127.0.0.1:15721/v1/models -H 'Authorization: Bearer ollama'
 ```
 
-Inspect the live key pool and usage (statuses only, no key text):
+Inspect usage and cap state (no key text):
 
 ```sh
 curl http://127.0.0.1:15721/usage -H 'Authorization: Bearer ollama'
@@ -137,27 +130,14 @@ Example `/usage` response:
 
 ```json
 {
-  "total": 2,
-  "active_index": 1,
-  "keys": [
-    {
-      "index": 0, "status": "active", "active": false,
-      "weekly_usage": 0.20, "remaining": 0.80,
-      "daily_cap": 0.1333, "days_left": 5, "reset_at": "2026-08-23T00:00:00Z",
-      "daily_usage_delta": 0.0, "daily_capped": false
-    },
-    {
-      "index": 1, "status": "active", "active": true,
-      "weekly_usage": 0.156, "remaining": 0.844,
-      "daily_cap": 0.1407, "days_left": 5, "reset_at": "2026-08-23T00:00:00Z",
-      "daily_usage_delta": 0.014, "daily_capped": false
-    }
-  ]
+  "status": "active",
+  "weekly_usage": 0.156, "remaining": 0.844,
+  "daily_usage": 0.014, "daily_cap": 0.1407, "daily_capped": false,
+  "days_left": 6, "reset_at": "2026-08-23T00:00:00Z",
+  "hours_until_daily_reset": 4.7, "hours_until_weekly_reset": 124.7,
+  "cooldown_until": null, "last_error": null
 }
 ```
-
-Requests are routed to the key with the lowest `weekly_usage` that is not
-`daily_capped` (key 1 above).
 
 ### Point Claude at it
 
@@ -202,8 +182,8 @@ launchctl kickstart -k gui/$(id -u)/com.ollama.gateway
 ## Menu-bar monitor (macOS)
 
 The `statusbar/` directory contains a small Swift menu-bar app that polls
-`GET /keys` every 5 s and shows, per key: weekly usage, a drawn progress bar
-for today's usage against the daily cap, days-left to reset, and
+`GET /usage` every 5 s and shows weekly usage, a drawn progress bar for today's
+usage against the daily cap, the time until each reset, and
 active/capped/cooldown state. Build and run:
 
 ```sh
@@ -221,18 +201,18 @@ All settings are env vars (set in `.env` or the environment).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OLLAMA_API_KEY` | — | Fallback key used only when `keys.txt` is empty. |
+| `OLLAMA_API_KEY` | — | Your Ollama Cloud API key (required). |
 | `GATEWAY_API_KEY` | `ollama` | Local password Claude sends to the gateway. |
-| `OLLAMA_KEYS_FILE` | `~/.ollama-gateway/keys.txt` | One Ollama key per line. |
-| `OLLAMA_RESETS_FILE` | `~/.ollama-gateway/resets.json` | Per-key weekly reset anchors. |
-| `OLLAMA_SAMPLES_FILE` | `~/.ollama-gateway/usage-samples.json` | Persisted rolling daily-usage samples so the "today" bar survives restarts. |
-| `USAGE_POLL_SECONDS` | `60` | How often to refresh per-key usage from `/api/usage`. |
-| `MAX_DAILY_USAGE_FRACTION` | `0.14` | Fixed daily-cap fallback (no `resets.json`). |
+| `OLLAMA_RESET_FILE` | `~/.ollama-gateway/reset.json` | Weekly reset anchor. |
+| `OLLAMA_BASELINE_FILE` | `~/.ollama-gateway/daily-usage.json` | Weekly usage at the last midnight, so today's count survives restarts. |
+| `USAGE_POLL_SECONDS` | `60` | How often to refresh usage from `/api/usage`. |
+| `MAX_DAILY_USAGE_FRACTION` | `0.14` | Fixed daily cap when there is no `reset.json`. |
 | `DYNAMIC_CAP_MIN` / `DYNAMIC_CAP_MAX` | `0.02` / `0.5` | Clamp bounds for the dynamic daily cap. |
-| `DAILY_USAGE_WINDOW_SECONDS` | `86400` | Rolling window for the daily cap (24 h). |
+| `DAILY_RESET_TZ` | system timezone | IANA timezone whose midnight resets the daily cap. |
 | `RESET_AUTO_ADVANCE` | `1` | Auto-advance a confirmed reset +7 days (fixed weekly). |
-| `KEY_COOLDOWN_SECONDS` | `3600` | How long an exhausted key stays parked before retry. |
-| `EXHAUSTED_STATUS` | `402,429` | Upstream statuses that trigger key exhaustion. |
+| `QUOTA_COOLDOWN_SECONDS` | `300` | Pause after Ollama reports a quota error. |
+| `EXHAUSTED_STATUS` | `402,429` | Upstream statuses treated as a quota error. |
+| `EXHAUSTED_BODY_PATTERNS` | `quota,usage limit,insufficient,exhausted` | Error texts treated as a quota error (4xx only). |
 | `OLLAMA_BASE_URL` | `https://ollama.com` | Upstream Ollama Cloud base URL. |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | `127.0.0.1` / `15721` | Bind address. |
 | `OLLAMA_SONNET_MODEL` / `OLLAMA_OPUS_MODEL` / `OLLAMA_HAIKU_MODEL` | see `.env.example` | Model route overrides. |
@@ -248,11 +228,12 @@ python3 -m py_compile gateway.py
 
 ## How the daily cap is computed
 
-For each key, on every request cycle the gateway:
+Before each request the gateway:
 
 1. Reads `limits.weekly.usage` (a 0.0–1.0 fraction) from
-   `GET https://ollama.com/api/usage` (Bearer-authed with that key; cached for
-   `USAGE_POLL_SECONDS`).
+   `GET https://ollama.com/api/usage` (cached for `USAGE_POLL_SECONDS`). If
+   Ollama reports no weekly value for your plan, the daily cap is inactive and
+   only the quota cooldown applies.
 2. Computes `remaining = 1.0 - weekly.usage` and
    `days_left = ceil((reset_at - now) / 86400)` — rounded **up** to match
    Ollama's "N days remaining" display (5 days 5 h shows as "6 days").
@@ -260,9 +241,8 @@ For each key, on every request cycle the gateway:
    DYNAMIC_CAP_MAX)`. Ceil already absorbs the partial-day imprecision, so the
    budget can't run out before the reset (the cap errs conservative: it
    overestimates days, giving a slightly smaller per-day allowance).
-4. Tracks a rolling 24 h of usage samples; if the delta exceeds the cap, the
-   key is `daily_capped` (skipped by routing) until the oldest over-cap sample
-   rolls out.
+4. Compares today's usage (since local midnight) with the cap. Once it reaches
+   the cap, requests get a `daily_budget_reached` error until midnight.
 
 Worked example: `remaining = 0.90`, Ollama shows `days_left = 2` →
 `cap = 0.90 / 2 = 0.45` per day. Fresh week (`remaining ≈ 1.0`,
@@ -285,8 +265,8 @@ so leftover budget is spendable before reset.
 ## Project layout
 
 ```text
-gateway.py                 # the gateway (protocol translation + rotation + cap)
-tests/test_gateway.py      # offline test suite (47 tests)
+gateway.py                 # the gateway (protocol translation + daily cap)
+tests/test_gateway.py      # offline test suite
 .env.example               # template for .env (placeholders only)
 statusbar/                 # macOS menu-bar monitor (Swift)
   StatusState.swift        #   data model + view data (unit-tested)

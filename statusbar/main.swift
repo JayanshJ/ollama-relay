@@ -11,12 +11,11 @@ let env = parseEnv(envText)
 let gatewayKey = env["GATEWAY_API_KEY"] ?? ""
 let host = env["GATEWAY_HOST"] ?? "127.0.0.1"
 let port = env["GATEWAY_PORT"] ?? "15721"
-let keysURL = buildKeysURL(host: host, port: port)
+let usageURL = buildUsageURL(host: host, port: port)
 
 // ---- app state ----
 var cached: StatusState = deriveState(.down("starting…"), now: Date().timeIntervalSince1970)
 var prevLevel: Level? = nil
-var prevActiveIndex: Int? = nil
 
 // ---- menu bar item ----
 let app = NSApplication.shared
@@ -42,10 +41,8 @@ func handleEdges(_ edges: [Edge]) {
         switch e {
         case .down(let reason):
             postNotification("Ollama gateway", "down — \(reason)")
-        case .recover(let idx):
-            postNotification("Ollama gateway", "recovered (key #\(idx + 1) active)")
-        case .failover(let a, let b):
-            postNotification("Ollama gateway", "key failover: #\(a + 1) → #\(b + 1)")
+        case .recover:
+            postNotification("Ollama gateway", "recovered")
         }
     }
 }
@@ -53,37 +50,35 @@ func handleEdges(_ edges: [Edge]) {
 // ---- poll ----
 func poll() {
     let now = Date().timeIntervalSince1970
-    var req = URLRequest(url: keysURL, timeoutInterval: 4.0)
+    var req = URLRequest(url: usageURL, timeoutInterval: 4.0)
     req.setValue("Bearer " + gatewayKey, forHTTPHeaderField: "Authorization")
     let task = URLSession.shared.dataTask(with: req) { data, response, error in
         let result: PollResult
         if error != nil {
             result = .down("connection refused")
         } else if let http = response as? HTTPURLResponse {
-            if http.statusCode == 401 { result = .down("auth: /keys 401") }
+            if http.statusCode == 401 { result = .down("auth: /usage 401") }
             else if http.statusCode != 200 { result = .down("HTTP \(http.statusCode)") }
             else if let d = data {
-                do { result = .up(try JSONDecoder().decode(KeysResponse.self, from: d)) }
+                do { result = .up(try JSONDecoder().decode(UsageInfo.self, from: d)) }
                 catch { result = .down("bad response") }
             } else { result = .down("empty response") }
         } else {
             result = .down("no response")
         }
         let state = deriveState(result, now: now)
-        let edges = transitions(prevLevel: prevLevel,
-                                 prevActiveIndex: prevActiveIndex, cur: state)
+        let edges = transitions(prevLevel: prevLevel, cur: state)
         handleEdges(edges)
         prevLevel = state.level
-        prevActiveIndex = state.activeKeyIndex
         cached = state
         DispatchQueue.main.async { statusItem.button?.title = state.glyph }
     }
     if gatewayKey.isEmpty {
         // nothing to poll against meaningfully, but still mark down
         let state = deriveState(.down("not configured"), now: now)
-        let edges = transitions(prevLevel: prevLevel, prevActiveIndex: prevActiveIndex, cur: state)
+        let edges = transitions(prevLevel: prevLevel, cur: state)
         handleEdges(edges)
-        prevLevel = state.level; prevActiveIndex = state.activeKeyIndex; cached = state
+        prevLevel = state.level; cached = state
         DispatchQueue.main.async { statusItem.button?.title = state.glyph }
         return
     }
@@ -110,23 +105,13 @@ final class MenuController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        if let infos = cached.keyInfos {
-            for (i, k) in infos.enumerated() {
-                let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-                let view = KeyPanelView(data: viewDataForKey(k, now: Date().timeIntervalSince1970),
-                                        isFirst: i == 0)
-                item.view = view
-                menu.addItem(item)
-                if i < infos.count - 1 {
-                    menu.addItem(.separator())
-                }
-            }
+        if let usage = cached.usage {
+            let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            item.view = UsagePanelView(data: viewData(usage, now: Date().timeIntervalSince1970))
+            menu.addItem(item)
         } else {
-            // Down: show the reason row(s) as plain items.
-            for row in cached.rows {
-                menu.addItem(NSMenuItem(title: "\(row.label) — \(row.detail)",
-                                        action: nil, keyEquivalent: ""))
-            }
+            menu.addItem(NSMenuItem(title: "Gateway — \(cached.detail)",
+                                    action: nil, keyEquivalent: ""))
         }
 
         menu.addItem(.separator())
@@ -183,16 +168,13 @@ final class TotalsView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// A custom view rendering one key: name (bold if active), weekly usage bar,
-/// today-vs-cap bar, days-left, capped/error/cooldown states. Theme-aware via
-/// semantic colors so it reads correctly in light and dark mode.
-final class KeyPanelView: NSView {
-    init(data: KeyViewData, isFirst: Bool) {
-        // Height: key name row + 2 bar rows + resets row. Sized to fit.
-        let height: CGFloat = 86
-        let width: CGFloat = 340
-        let frame = NSRect(x: 0, y: 0, width: width, height: height)
-        super.init(frame: frame)
+/// A custom view rendering the account: status, weekly usage bar, today-vs-cap
+/// bar and reset times. Theme-aware via semantic colors so it reads correctly
+/// in light and dark mode.
+final class UsagePanelView: NSView {
+    init(data: UsageViewData) {
+        // Height: status row + 2 bar rows + resets row. Sized to fit.
+        super.init(frame: NSRect(x: 0, y: 0, width: 340, height: 86))
         buildSubviews(data: data)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -203,33 +185,19 @@ final class KeyPanelView: NSView {
     private let valueW: CGFloat = 34       // "100%" right-aligned
     private let barGap: CGFloat = 10       // gap between label and bar, bar and value
 
-    private func buildSubviews(data: KeyViewData) {
-        let labelColor = data.isActive ? NSColor.controlAccentColor : NSColor.secondaryLabelColor
-        let nameFont = NSFont.systemFont(ofSize: 13,
-            weight: data.isActive ? .semibold : .regular)
-        let name = NSTextField(labelWithString: "Key \(data.index + 1)")
-        name.font = nameFont
-        name.textColor = labelColor
-        name.frame = NSRect(x: padX, y: 62, width: 140, height: 18)
+    private func buildSubviews(data: UsageViewData) {
+        let name = NSTextField(labelWithString: "Usage")
+        name.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        name.textColor = NSColor.controlAccentColor
+        name.frame = NSRect(x: padX, y: 62, width: 60, height: 18)
         addSubview(name)
 
-        let statusText: String
-        if let err = data.errorText {
-            statusText = err
-        } else if let cd = data.cooldownSec {
-            statusText = "cooldown \(formatCooldown(Double(cd)))"
-        } else if data.capped {
-            statusText = "capped today"
-        } else if data.status == "active" {
-            statusText = "active"
-        } else {
-            statusText = data.status
-        }
-        let status = NSTextField(labelWithString: statusText)
+        let status = NSTextField(labelWithString: data.statusText)
         status.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         status.textColor = data.capped ? NSColor.systemOrange : NSColor.tertiaryLabelColor
         status.alignment = .right
-        status.frame = NSRect(x: bounds.maxX - padX - 150, y: 62, width: 150, height: 18)
+        status.lineBreakMode = .byTruncatingTail
+        status.frame = NSRect(x: bounds.maxX - padX - 230, y: 62, width: 230, height: 18)
         addSubview(status)
 
         // Weekly usage bar

@@ -17,6 +17,8 @@ Cloud. The Ollama key must stay server-side and must never be logged or returned
 
 ## Guardrails
 
+- One Ollama account only: Ollama allows one account per person, so never add a key pool, key
+  rotation, or failover to another account.
 - Always bind to loopback by default.
 - Always authenticate inference/model endpoints with `GATEWAY_API_KEY`.
 - Never forward the downstream credential to Ollama; only use `OLLAMA_API_KEY` from the process.

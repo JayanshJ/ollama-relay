@@ -3,9 +3,13 @@ __pycache__/
 *.pyc
 *.log
 certs/
-keys.txt
 
-# Usage-rotation runtime state: per-key reset anchors + daily samples (local)
+# Runtime state (local)
+reset.json
+daily-usage.json
+
+# Files of older versions, still ignored so old keys are never committed
+keys.txt
 resets.json
 usage-samples.json
 daily-baseline.json

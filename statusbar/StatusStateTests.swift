@@ -13,63 +13,40 @@ func assertTrue(_ cond: Bool, _ msg: String,
     if !cond { print("FAIL \(file):\(line): \(msg)"); failures += 1 }
 }
 
-func key(_ index: Int, _ status: String, _ active: Bool,
-         exhaustedAt: Double? = nil, cooldownUntil: Double? = nil,
-         lastError: LastError? = nil,
-         weeklyUsage: Double? = nil, dailyUsageDelta: Double? = nil,
-         dailyCapped: Bool? = nil, dailyCap: Double? = nil,
-         daysLeft: Int? = nil) -> KeyInfo {
-    KeyInfo(index: index, status: status, active: active,
-            exhaustedAt: exhaustedAt, cooldownUntil: cooldownUntil,
-            lastError: lastError,
-            weeklyUsage: weeklyUsage, dailyUsageDelta: dailyUsageDelta,
-            dailyCapped: dailyCapped, dailyCap: dailyCap,
-            daysLeft: daysLeft)
-}
-
 @main
 struct TestRunner {
     static func main() {
-        // --- deriveState: green ---
+        // --- deriveState: green, with weekly usage in the menu bar ---
         do {
-            let resp = KeysResponse(total: 2, activeIndex: 0, keys: [
-                key(0, "active", true), key(1, "active", false)
-            ])
-            let s = deriveState(.up(resp), now: 1000)
+            let s = deriveState(.up(UsageInfo(status: "active", weeklyUsage: 0.2)), now: 1000)
             assertEqual(s.level, .green, "green level")
-            assertEqual(s.glyph, "🟢 2/2", "green glyph")
+            assertEqual(s.glyph, "🟢 20%", "green glyph")
             assertEqual(s.headline, "Gateway: up", "green headline")
-            assertEqual(s.activeKeyIndex, 0, "green activeKeyIndex")
-            assertEqual(s.rows.count, 2, "green row count")
-            assertEqual(s.rows[0].label, "Key 1", "row0 label")
-            assertEqual(s.rows[0].detail, "active", "row0 detail")
-            assertTrue(s.rows[0].isActive, "row0 active")
+            assertEqual(s.detail, "active", "green detail")
         }
 
-        // --- deriveState: yellow with cooldown countdown ---
+        // --- deriveState: usage not reported by Ollama ---
+        assertEqual(deriveState(.up(UsageInfo(status: "active")), now: 0).glyph, "🟢",
+                    "unknown usage glyph")
+
+        // --- deriveState: yellow while the quota cooldown runs ---
         do {
-            let resp = KeysResponse(total: 2, activeIndex: 1, keys: [
-                key(0, "exhausted", false, exhaustedAt: 1000, cooldownUntil: 1723),
-                key(1, "active", true)
-            ])
-            let s = deriveState(.up(resp), now: 1000)
-            assertEqual(s.level, .yellow, "yellow level")
-            assertEqual(s.glyph, "🟡 1/2", "yellow glyph")  // 1 active of 2
-            assertEqual(s.activeKeyIndex, 1, "yellow activeKeyIndex")
-            assertEqual(s.rows[0].label, "Key 1", "exhausted row label")
-            assertEqual(s.rows[0].detail, "exhausted (cooldown 12m03s)",
-                        "exhausted cooldown detail")
+            let u = UsageInfo(status: "exhausted", cooldownUntil: 1723,
+                              lastError: LastError(status: 429, snippet: "quota exceeded"))
+            let s = deriveState(.up(u), now: 1000)
+            assertEqual(s.level, .yellow, "exhausted level")
+            assertEqual(s.detail, "quota used up, retry in 12m03s", "cooldown detail")
+            assertEqual(deriveState(.up(u), now: 2000).detail, "error: quota exceeded",
+                        "error detail after cooldown")
         }
 
-        // --- deriveState: yellow with last_error (no cooldown) ---
+        // --- deriveState: yellow when today's budget is used up ---
         do {
-            let resp = KeysResponse(total: 2, activeIndex: 1, keys: [
-                key(0, "exhausted", false, lastError: LastError(status: 429, snippet: "quota exceeded")),
-                key(1, "active", true)
-            ])
-            let s = deriveState(.up(resp), now: 1000)
-            assertEqual(s.level, .yellow, "error yellow level")
-            assertEqual(s.rows[0].detail, "error: quota exceeded", "error row detail")
+            let s = deriveState(.up(UsageInfo(status: "active", weeklyUsage: 0.3,
+                                              dailyCapped: true)), now: 0)
+            assertEqual(s.level, .yellow, "capped level")
+            assertEqual(s.glyph, "🟡 30%", "capped glyph")
+            assertEqual(s.detail, "capped today", "capped detail")
         }
 
         // --- deriveState: red (down) ---
@@ -78,8 +55,8 @@ struct TestRunner {
             assertEqual(s.level, .red, "red level")
             assertEqual(s.glyph, "🔴 DOWN", "red glyph")
             assertEqual(s.headline, "Gateway: DOWN", "red headline")
-            assertTrue(s.activeKeyIndex == nil, "red activeKeyIndex nil")
-            assertEqual(s.rows[0].detail, "connection refused", "red row reason")
+            assertEqual(s.detail, "connection refused", "red reason")
+            assertTrue(s.usage == nil, "red has no usage")
         }
 
         // --- formatCooldown ---
@@ -104,93 +81,66 @@ QUOTED="has spaces"
         assertEqual(env["QUOTED"], "has spaces", "env quoted")
         assertTrue(env["# a comment"] == nil, "env comment skipped")
 
-        // --- buildKeysURL ---
-        let url = buildKeysURL(host: "127.0.0.1", port: "15721")
-        assertEqual(url.absoluteString, "http://127.0.0.1:15721/keys", "keys url")
+        // --- buildUsageURL ---
+        assertEqual(buildUsageURL(host: "127.0.0.1", port: "15721").absoluteString,
+                    "http://127.0.0.1:15721/usage", "usage url")
 
-        // --- transitions: first tick is silent ---
+        // --- transitions ---
         do {
-            let s = deriveState(.up(KeysResponse(total: 2, activeIndex: 0,
-                keys: [key(0, "active", true), key(1, "active", false)])), now: 0)
-            assertEqual(transitions(prevLevel: nil, prevActiveIndex: nil, cur: s).count,
-                        0, "first tick silent")
-        }
-
-        // --- transitions: down edge ---
-        do {
-            let up = deriveState(.up(KeysResponse(total: 2, activeIndex: 0,
-                keys: [key(0, "active", true), key(1, "active", false)])), now: 0)
+            let up = deriveState(.up(UsageInfo(status: "active")), now: 0)
             let down = deriveState(.down("connection refused"), now: 1)
-            let edges = transitions(prevLevel: .green, prevActiveIndex: 0, cur: down)
-            assertEqual(edges.count, 1, "down one edge")
-            if case .down(let reason) = edges[0] { assertEqual(reason, "connection refused", "down reason") }
-            else { assertTrue(false, "expected .down") }
+            assertEqual(transitions(prevLevel: nil, cur: up), [], "first tick silent")
+            assertEqual(transitions(prevLevel: .green, cur: up), [], "no change")
+            assertEqual(transitions(prevLevel: .green, cur: down),
+                        [.down("connection refused")], "down edge")
+            assertEqual(transitions(prevLevel: .red, cur: down), [], "still down")
+            assertEqual(transitions(prevLevel: .red, cur: up), [.recover], "recover edge")
         }
-
-        // --- transitions: recover edge ---
-        do {
-            let down = deriveState(.down("x"), now: 0)
-            let up = deriveState(.up(KeysResponse(total: 2, activeIndex: 1,
-                keys: [key(0, "exhausted", false), key(1, "active", true)])), now: 1)
-            let edges = transitions(prevLevel: .red, prevActiveIndex: nil, cur: up)
-            assertEqual(edges.count, 1, "recover one edge")
-            if case .recover(let idx) = edges[0] { assertEqual(idx, 1, "recover active idx") }
-            else { assertTrue(false, "expected .recover") }
-        }
-
-        // --- transitions: failover edge (green->green, active index changed) ---
-        do {
-            let prev = deriveState(.up(KeysResponse(total: 2, activeIndex: 0,
-                keys: [key(0, "active", true), key(1, "active", false)])), now: 0)
-            let cur = deriveState(.up(KeysResponse(total: 2, activeIndex: 1,
-                keys: [key(0, "exhausted", false), key(1, "active", true)])), now: 1)
-            let edges = transitions(prevLevel: prev.level, prevActiveIndex: 0, cur: cur)
-            // recover? no (wasn't red). failover? yes (active index 0 -> 1).
-            var sawFailover = false
-            for e in edges { if case .failover(let a, let b) = e { assertEqual(a,0,"fo a"); assertEqual(b,1,"fo b"); sawFailover = true } }
-            assertTrue(sawFailover, "failover edge present")
-        }
-
-        // --- daily bar + usage detail tests ---
-        DailyBarTests.run()
 
         // --- token totals (formatting, parsing, field population) ---
         TokenTotalsTests.run()
 
-        // --- viewDataForKey: structured fields for the custom renderer ---
+        // --- viewData: structured fields for the custom renderer ---
         do {
-            let k = key(0, "active", true, weeklyUsage: 0.20, dailyUsageDelta: 0.07,
-                        dailyCap: 0.14, daysLeft: 5)
-            let v = viewDataForKey(k, now: 0)
+            let v = viewData(UsageInfo(status: "active", weeklyUsage: 0.20, dailyUsage: 0.07,
+                                       dailyCap: 0.14, daysLeft: 5), now: 0)
             assertEqual(v.weeklyPct, 20, "vd weekly pct")
             assertEqual(v.daysLeft, 5, "vd days left")
             assertEqual(v.dailyCapPct, 14, "vd cap pct")
             assertEqual(v.todayPct, 50, "vd today pct")
-            assertTrue(abs((v.todayRatio ?? -1) - 0.5) < 0.001, "vd today ratio")
+            assertEqual(v.statusText, "active", "vd status")
             assertTrue(!v.capped, "vd not capped")
-            assertTrue(v.errorText == nil, "vd no error")
         }
         do {
-            // capped key: today delta exceeds cap -> ratio clamps to 1.0
-            let k = key(0, "active", true, weeklyUsage: 0.30, dailyUsageDelta: 0.20,
-                        dailyCapped: true, dailyCap: 0.14, daysLeft: 4)
-            let v = viewDataForKey(k, now: 0)
+            // today's usage above the cap -> ratio clamps to 1.0
+            let v = viewData(UsageInfo(status: "active", weeklyUsage: 0.30, dailyUsage: 0.20,
+                                       dailyCapped: true, dailyCap: 0.14), now: 0)
             assertTrue(v.capped, "vd capped flag")
             assertEqual(v.todayPct, 100, "vd today clamps to 100")
-            assertTrue(abs((v.todayRatio ?? -1) - 1.0) < 0.001, "vd ratio clamps 1.0")
         }
         do {
-            // exhausted key -> errorText/cooldownSec populated, no usage bars
-            let k = key(0, "exhausted", false, exhaustedAt: 1000, cooldownUntil: 1723)
-            let v = viewDataForKey(k, now: 1000)
-            assertEqual(v.cooldownSec, 723, "vd cooldown seconds")
-            assertTrue(v.weeklyPct == nil, "vd exhausted no weekly")
+            let v = viewData(UsageInfo(status: "active", dailyCap: 0.14), now: 0)
+            assertTrue(v.weeklyPct == nil && v.daysLeft == nil && v.todayPct == nil,
+                       "vd unknown usage nils")
         }
+
+        // --- decoding a real /usage payload ---
         do {
-            // old payload (no usage fields) -> optionals nil, no crash
-            let k = key(0, "active", true)
-            let v = viewDataForKey(k, now: 0)
-            assertTrue(v.weeklyPct == nil && v.daysLeft == nil && v.todayPct == nil, "vd old payload nils")
+            let json = """
+            {"status":"exhausted","cooldown_until":1300.5,
+             "last_error":{"status":429,"snippet":"weekly usage limit"},
+             "weekly_usage":0.156,"remaining":0.844,"daily_usage":0.014,
+             "daily_cap":0.1407,"daily_capped":false,"days_left":6,
+             "reset_at":"2026-08-23T00:00:00Z","hours_until_daily_reset":4.7,
+             "hours_until_weekly_reset":null}
+            """.data(using: .utf8)!
+            let u = try JSONDecoder().decode(UsageInfo.self, from: json)
+            assertEqual(u.lastError?.snippet, "weekly usage limit", "decode last_error")
+            assertEqual(u.weeklyUsage, 0.156, "decode weekly usage")
+            assertEqual(u.daysLeft, 6, "decode days left")
+            assertTrue(u.hoursUntilWeeklyReset == nil, "decode null")
+        } catch {
+            assertTrue(false, "decoding /usage threw: \(error)")
         }
 
         if failures > 0 {
@@ -249,70 +199,9 @@ enum TokenTotalsTests {
         // states (verifies the field is threaded through both branches and
         // that nil degrades cleanly).
         let noStats = "/no/such/stats-\(getpid()).json"
-        let up = deriveState(.up(KeysResponse(total: 1, activeIndex: 0,
-            keys: [key(0, "active", true)])), now: 0, statsPath: noStats)
+        let up = deriveState(.up(UsageInfo(status: "active")), now: 0, statsPath: noStats)
         assertTrue(up.tokenTotals == nil, "up totals nil when no file")
         let down = deriveState(.down("x"), now: 0, statsPath: noStats)
         assertTrue(down.tokenTotals == nil, "down totals nil when no file")
-    }
-}
-
-// Separate runner for the daily-bar tests (compiled in the same binary).
-enum DailyBarTests {
-    static func run() {
-        // bar at 0%: empty
-        let k0 = key(0, "active", true, weeklyUsage: 0.2, dailyUsageDelta: 0.0,
-                     dailyCap: 0.14, daysLeft: 5)
-        assertEqual(dailyBar(k0), "▱▱▱▱▱▱▱▱ 0%", "bar 0%")
-
-        // bar at 50%: delta 0.07 / cap 0.14 -> 4 of 8 filled
-        let k50 = key(0, "active", true, weeklyUsage: 0.2, dailyUsageDelta: 0.07,
-                      dailyCap: 0.14, daysLeft: 5)
-        assertEqual(dailyBar(k50), "▰▰▰▰▱▱▱▱ 50%", "bar 50%")
-
-        // bar clamps at 100%: delta > cap
-        let kover = key(0, "active", true, weeklyUsage: 0.2, dailyUsageDelta: 0.30,
-                        dailyCap: 0.14, daysLeft: 5)
-        assertEqual(dailyBar(kover), "▰▰▰▰▰▰▰▰ 100%", "bar clamp 100%")
-
-        // bar missing cap -> ""
-        let knocap = key(0, "active", true, weeklyUsage: 0.2, dailyUsageDelta: 0.07)
-        assertEqual(dailyBar(knocap), "", "bar no cap -> empty")
-
-        // activeDetail includes weekly %, days left, and bar
-        let s = deriveState(.up(KeysResponse(total: 1, activeIndex: 0, keys: [
-            key(0, "active", true, weeklyUsage: 0.20, dailyUsageDelta: 0.07,
-                dailyCap: 0.14, daysLeft: 5)
-        ])), now: 0)
-        assertEqual(s.rows[0].detail, "wk 20% 5d left  ▰▰▰▰▱▱▱▱ 50%", "active detail")
-
-        // CAPPED marker when daily_capped is true
-        let sc = deriveState(.up(KeysResponse(total: 1, activeIndex: 0, keys: [
-            key(0, "active", true, weeklyUsage: 0.30, dailyUsageDelta: 0.20,
-                dailyCapped: true, dailyCap: 0.14, daysLeft: 4)
-        ])), now: 0)
-        assertTrue(sc.rows[0].detail.contains("CAPPED"), "capped marker present")
-
-        // Old /keys payload (no usage fields) -> detail "active", no crash
-        let oldResp = KeysResponse(total: 1, activeIndex: 0, keys: [
-            key(0, "active", true)
-        ])
-        let so = deriveState(.up(oldResp), now: 0)
-        assertEqual(so.rows[0].detail, "active", "old payload fallback")
-
-        // last_error as object decodes without crashing (the old false-DOWN bug)
-        do {
-            let json = """
-            {"total":1,"active_index":0,"keys":[{"index":0,"status":"exhausted",
-            "active":false,"exhausted_at":1000,"cooldown_until":null,
-            "last_error":{"status":429,"snippet":"weekly usage limit"}}]}
-            """.data(using: .utf8)!
-            let resp = try JSONDecoder().decode(KeysResponse.self, from: json)
-            assertEqual(resp.keys[0].lastError?.snippet, "weekly usage limit", "last_error object decode")
-            let s = deriveState(.up(resp), now: 1001)
-            assertEqual(s.rows[0].detail, "error: weekly usage limit", "last_error row detail")
-        } catch {
-            assertTrue(false, "last_error object decode threw: \(error)")
-        }
     }
 }

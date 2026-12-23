@@ -1,83 +1,36 @@
 import Foundation
 
-struct KeyInfo: Decodable, Equatable {
-    let index: Int
-    let status: String
-    let active: Bool
-    let exhaustedAt: Double?
-    let cooldownUntil: Double?
-    let lastError: LastError?
-
-    // Usage-rotation fields. All optional + defaulted so the app keeps working
-    // against an older /keys response that lacks them (graceful decode).
-    let weeklyUsage: Double?
-    let dailyUsageDelta: Double?
-    let dailyCapped: Bool?
-    let dailyCap: Double?
-    let daysLeft: Int?
-    let resetAt: String?
-    let hoursUntilDailyReset: Double?
-    let hoursUntilWeeklyReset: Double?
+/// The gateway's GET /usage response: the state of the one Ollama account.
+/// Usage fields are optional because Ollama may not report them.
+struct UsageInfo: Decodable, Equatable {
+    let status: String                 // "active" | "exhausted"
+    var cooldownUntil: Double? = nil
+    var lastError: LastError? = nil
+    var weeklyUsage: Double? = nil
+    var dailyUsage: Double? = nil
+    var dailyCapped: Bool? = nil
+    var dailyCap: Double? = nil
+    var daysLeft: Int? = nil
+    var hoursUntilDailyReset: Double? = nil
+    var hoursUntilWeeklyReset: Double? = nil
 
     enum CodingKeys: String, CodingKey {
-        case index, status, active
-        case exhaustedAt = "exhausted_at"
+        case status
         case cooldownUntil = "cooldown_until"
         case lastError = "last_error"
         case weeklyUsage = "weekly_usage"
-        case dailyUsageDelta = "daily_usage_delta"
+        case dailyUsage = "daily_usage"
         case dailyCapped = "daily_capped"
         case dailyCap = "daily_cap"
         case daysLeft = "days_left"
-        case resetAt = "reset_at"
         case hoursUntilDailyReset = "hours_until_daily_reset"
         case hoursUntilWeeklyReset = "hours_until_weekly_reset"
-    }
-
-    // Backward-compatible defaults so decoding an older /keys payload (without
-    // the usage fields) still succeeds.
-    init(index: Int, status: String, active: Bool,
-         exhaustedAt: Double? = nil, cooldownUntil: Double? = nil,
-         lastError: LastError? = nil,
-         weeklyUsage: Double? = nil, dailyUsageDelta: Double? = nil,
-         dailyCapped: Bool? = nil, dailyCap: Double? = nil,
-         daysLeft: Int? = nil, resetAt: String? = nil,
-         hoursUntilDailyReset: Double? = nil,
-         hoursUntilWeeklyReset: Double? = nil) {
-        self.index = index; self.status = status; self.active = active
-        self.exhaustedAt = exhaustedAt; self.cooldownUntil = cooldownUntil
-        self.lastError = lastError
-        self.weeklyUsage = weeklyUsage; self.dailyUsageDelta = dailyUsageDelta
-        self.dailyCapped = dailyCapped; self.dailyCap = dailyCap
-        self.daysLeft = daysLeft; self.resetAt = resetAt
-        self.hoursUntilDailyReset = hoursUntilDailyReset
-        self.hoursUntilWeeklyReset = hoursUntilWeeklyReset
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            index: try c.decode(Int.self, forKey: .index),
-            status: try c.decode(String.self, forKey: .status),
-            active: try c.decode(Bool.self, forKey: .active),
-            exhaustedAt: try c.decodeIfPresent(Double.self, forKey: .exhaustedAt),
-            cooldownUntil: try c.decodeIfPresent(Double.self, forKey: .cooldownUntil),
-            lastError: try c.decodeIfPresent(LastError.self, forKey: .lastError),
-            weeklyUsage: try c.decodeIfPresent(Double.self, forKey: .weeklyUsage),
-            dailyUsageDelta: try c.decodeIfPresent(Double.self, forKey: .dailyUsageDelta),
-            dailyCapped: try c.decodeIfPresent(Bool.self, forKey: .dailyCapped),
-            dailyCap: try c.decodeIfPresent(Double.self, forKey: .dailyCap),
-            daysLeft: try c.decodeIfPresent(Int.self, forKey: .daysLeft),
-            resetAt: try c.decodeIfPresent(String.self, forKey: .resetAt),
-            hoursUntilDailyReset: try c.decodeIfPresent(Double.self, forKey: .hoursUntilDailyReset),
-            hoursUntilWeeklyReset: try c.decodeIfPresent(Double.self, forKey: .hoursUntilWeeklyReset)
-        )
     }
 }
 
 // The gateway returns last_error as an object {"status":429,"snippet":"..."}.
 // Modeling it as a struct (not String?) avoids the decode crash that previously
-// made the status bar show a false DOWN whenever any key had a last_error.
+// made the status bar show a false DOWN whenever there was a last_error.
 struct LastError: Decodable, Equatable {
     let status: Int?
     let snippet: String?
@@ -85,41 +38,22 @@ struct LastError: Decodable, Equatable {
     var display: String { snippet ?? (status.map { "HTTP \($0)" } ?? "") }
 }
 
-struct KeysResponse: Decodable, Equatable {
-    let total: Int
-    let activeIndex: Int
-    let keys: [KeyInfo]
-
-    enum CodingKeys: String, CodingKey {
-        case total
-        case activeIndex = "active_index"
-        case keys
-    }
-}
-
 enum Level: Equatable { case green, yellow, red }
-
-struct KeyRow: Equatable {
-    let label: String
-    let detail: String
-    let isActive: Bool
-}
 
 struct StatusState: Equatable {
     let level: Level
     let glyph: String
     let headline: String
-    let rows: [KeyRow]
-    let activeKeyIndex: Int?
-    // Raw key info for the custom-view menu renderer (nil when down).
-    let keyInfos: [KeyInfo]?
+    let detail: String
+    // Raw usage for the custom-view menu renderer (nil when down).
+    let usage: UsageInfo?
     // Cumulative all-time token totals from Claude Code's stats-cache.json.
     // nil when unavailable (file missing/unreadable) so the row hides cleanly.
     let tokenTotals: TokenTotals?
 }
 
 enum PollResult {
-    case up(KeysResponse)
+    case up(UsageInfo)
     case down(String)
 }
 
@@ -132,7 +66,7 @@ func formatCooldown(_ seconds: Double) -> String {
 
 /// Cumulative token totals read from Claude Code's stats-cache.json. The menu
 /// bar shows these as a "Total used" row so the user can see all-time usage at
-/// a glance, independent of the per-key weekly/daily bars.
+/// a glance, independent of the weekly/daily bars.
 struct TokenTotals: Equatable {
     let inputTokens: Int64
     let outputTokens: Int64
@@ -187,110 +121,52 @@ func truncate(_ s: String, _ n: Int) -> String {
     s.count <= n ? s : String(s.prefix(n - 1)) + "…"
 }
 
-private func rowForKey(_ k: KeyInfo, now: Double) -> KeyRow {
-    let label = "Key \(k.index + 1)"
-    if k.status == "exhausted" {
-        if let until = k.cooldownUntil, until > now {
-            return KeyRow(label: label,
-                          detail: "exhausted (cooldown \(formatCooldown(until - now)))",
-                          isActive: k.active)
-        }
-        if let err = k.lastError, !err.display.isEmpty {
-            return KeyRow(label: label, detail: "error: \(truncate(err.display, 60))",
-                          isActive: k.active)
-        }
-        return KeyRow(label: label, detail: "exhausted", isActive: k.active)
-    }
-    if let err = k.lastError, !err.display.isEmpty {
-        return KeyRow(label: label, detail: "error: \(truncate(err.display, 60))",
-                      isActive: k.active)
-    }
-    // Active key: show weekly usage + a daily-cap progress bar.
-    let detail = activeDetail(k)
-    return KeyRow(label: label, detail: detail, isActive: k.active)
-}
-
-/// Structured per-key data for the custom-view menu renderer.
-/// Ratios are 0.0...1.0 (clamped); nil means "unknown / not available" so the
-/// renderer can hide that row (e.g. daysLeft is nil against an older gateway).
-struct KeyViewData: Equatable {
-    let index: Int
-    let isActive: Bool
-    let status: String             // "active" | "exhausted"
+/// Structured data for the custom-view menu renderer. Ratios are 0.0...1.0
+/// (clamped); nil means "unknown" so the renderer can hide that row.
+struct UsageViewData: Equatable {
     let weeklyPct: Int?            // 0...100 weekly usage
-    let daysLeft: Int?             // floored days to reset
+    let daysLeft: Int?             // days to reset, rounded up
     let dailyCapPct: Int?          // daily cap as % of weekly limit, 0...100
     let todayPct: Int?             // today's usage as % of daily cap, 0...100
     let todayRatio: Double?        // 0...1, for the drawn bar
     let capped: Bool
-    let errorText: String?         // non-nil if the key has an error to show
-    let cooldownSec: Int?          // seconds of cooldown remaining (if exhausted)
+    let statusText: String
     let hoursUntilDailyReset: Double?   // until local midnight
     let hoursUntilWeeklyReset: Double?  // until weekly limit reset
 }
 
-/// Build structured view data for a key. nil optional fields mean "unknown".
-func viewDataForKey(_ k: KeyInfo, now: Double) -> KeyViewData {
-    var errorText: String? = nil
-    var cooldown: Int? = nil
-    if k.status == "exhausted" {
-        if let until = k.cooldownUntil, until > now {
-            cooldown = Int((until - now).rounded())
-        } else if let err = k.lastError, !err.display.isEmpty {
-            errorText = truncate(err.display, 60)
-        } else {
-            errorText = "exhausted"
+/// One short text for the account's state.
+func statusText(_ u: UsageInfo, now: Double) -> String {
+    if u.status == "exhausted" {
+        if let until = u.cooldownUntil, until > now {
+            return "quota used up, retry in \(formatCooldown(until - now))"
         }
-    } else if let err = k.lastError, !err.display.isEmpty {
-        errorText = truncate(err.display, 60)
+        if let err = u.lastError, !err.display.isEmpty {
+            return "error: \(truncate(err.display, 60))"
+        }
+        return "quota used up"
     }
-    let weeklyPct: Int? = k.weeklyUsage.map { Int(($0 * 100).rounded()) }
-    let daysLeft: Int? = k.daysLeft
-    let dailyCapPct: Int? = k.dailyCap.map { Int(($0 * 100).rounded()) }
-    var todayPct: Int? = nil
-    var todayRatio: Double? = nil
-    if let cap = k.dailyCap, cap > 0 {
-        let delta = k.dailyUsageDelta ?? 0.0
-        let r = max(0.0, min(1.0, delta / cap))
-        todayRatio = r
-        todayPct = Int((r * 100).rounded())
-    }
-    return KeyViewData(
-        index: k.index, isActive: k.active, status: k.status,
-        weeklyPct: weeklyPct, daysLeft: daysLeft, dailyCapPct: dailyCapPct,
-        todayPct: todayPct, todayRatio: todayRatio,
-        capped: k.dailyCapped == true, errorText: errorText, cooldownSec: cooldown,
-        hoursUntilDailyReset: k.hoursUntilDailyReset,
-        hoursUntilWeeklyReset: k.hoursUntilWeeklyReset
+    return u.dailyCapped == true ? "capped today" : "active"
+}
+
+/// Today's usage against the daily cap, 0...1. nil if either is unknown.
+func todayRatio(_ u: UsageInfo) -> Double? {
+    guard let cap = u.dailyCap, cap > 0, let today = u.dailyUsage else { return nil }
+    return max(0.0, min(1.0, today / cap))
+}
+
+func percent(_ fraction: Double) -> Int { Int((fraction * 100).rounded()) }
+
+func viewData(_ u: UsageInfo, now: Double) -> UsageViewData {
+    let ratio = todayRatio(u)
+    return UsageViewData(
+        weeklyPct: u.weeklyUsage.map(percent), daysLeft: u.daysLeft,
+        dailyCapPct: u.dailyCap.map(percent),
+        todayPct: ratio.map(percent), todayRatio: ratio,
+        capped: u.dailyCapped == true, statusText: statusText(u, now: now),
+        hoursUntilDailyReset: u.hoursUntilDailyReset,
+        hoursUntilWeeklyReset: u.hoursUntilWeeklyReset
     )
-}
-
-/// Build the detail string for an active key: weekly usage %, days left, and a
-/// text progress bar of today's usage against the daily cap. If the usage
-/// fields are absent (older gateway), falls back to just "active".
-func activeDetail(_ k: KeyInfo) -> String {
-    guard let weekly = k.weeklyUsage else { return "active" }
-    let pct = Int((weekly * 100).rounded())
-    var parts: [String] = ["wk \(pct)%"]
-    if let dl = k.daysLeft { parts.append("\(dl)d left") }
-    if k.dailyCapped == true { parts.append("CAPPED") }
-    let bar = dailyBar(k)
-    return parts.joined(separator: " ") + "  " + bar
-}
-
-/// A compact text progress bar of daily usage vs the daily cap, e.g. "▰▰▱▱ 50%".
-/// 8 cells, filled proportional to daily_usage_delta / daily_cap (clamped 0..1).
-/// Returns "" if the needed fields are missing.
-func dailyBar(_ k: KeyInfo) -> String {
-    guard let cap = k.dailyCap, cap > 0 else { return "" }
-    let delta = k.dailyUsageDelta ?? 0.0
-    let ratio = max(0.0, min(1.0, delta / cap))
-    let cells = 8
-    let filled = Int((ratio * Double(cells)).rounded())
-    let bar = String(repeating: "▰", count: filled) +
-              String(repeating: "▱", count: cells - filled)
-    let pct = Int((ratio * 100).rounded())
-    return "\(bar) \(pct)%"
 }
 
 func parseEnv(_ text: String) -> [String: String] {
@@ -309,32 +185,20 @@ func parseEnv(_ text: String) -> [String: String] {
     return out
 }
 
-func buildKeysURL(host: String, port: String) -> URL {
-    URL(string: "http://\(host):\(port)/keys")!
+func buildUsageURL(host: String, port: String) -> URL {
+    URL(string: "http://\(host):\(port)/usage")!
 }
 
-enum Edge {
+enum Edge: Equatable {
     case down(String)
-    case recover(Int)
-    case failover(Int, Int)
+    case recover
 }
 
-func transitions(prevLevel: Level?, prevActiveIndex: Int?, cur: StatusState) -> [Edge] {
+func transitions(prevLevel: Level?, cur: StatusState) -> [Edge] {
     guard let prev = prevLevel else { return [] }  // first tick silent
-    var edges: [Edge] = []
-    if cur.level == .red && prev != .red {
-        let reason = cur.rows.first?.detail ?? ""
-        edges.append(.down(reason))
-        return edges
-    }
-    if cur.level != .red && prev == .red {
-        if let idx = cur.activeKeyIndex { edges.append(.recover(idx)) }
-    }
-    if cur.level != .red,
-       let p = prevActiveIndex, let c = cur.activeKeyIndex, p != c {
-        edges.append(.failover(p, c))
-    }
-    return edges
+    if cur.level == .red && prev != .red { return [.down(cur.detail)] }
+    if cur.level != .red && prev == .red { return [.recover] }
+    return []
 }
 
 func deriveState(_ result: PollResult, now: Double,
@@ -345,25 +209,16 @@ func deriveState(_ result: PollResult, now: Double,
     switch result {
     case .down(let reason):
         return StatusState(level: .red, glyph: "🔴 DOWN",
-                           headline: "Gateway: DOWN",
-                           rows: [KeyRow(label: "Gateway", detail: reason,
-                                         isActive: false)],
-                           activeKeyIndex: nil,
-                           keyInfos: nil,
-                           tokenTotals: totals)
-    case .up(let resp):
-        let activeCount = resp.keys.filter { $0.status == "active" }.count
-        let hasProblem = resp.keys.contains {
-            $0.status == "exhausted" || $0.lastError != nil
-        }
-        let level: Level = hasProblem ? .yellow : .green
-        let glyph = "\(hasProblem ? "🟡" : "🟢") \(activeCount)/\(resp.total)"
-        return StatusState(level: level, glyph: glyph,
-                           headline: "Gateway: up",
-                           rows: resp.keys.map { rowForKey($0, now: now) },
-                           activeKeyIndex: resp.activeIndex,
-                           keyInfos: resp.keys,
-                           tokenTotals: totals)
+                           headline: "Gateway: DOWN", detail: reason,
+                           usage: nil, tokenTotals: totals)
+    case .up(let u):
+        // Paused = the gateway answers, but sends nothing to Ollama right now.
+        let paused = u.status == "exhausted" || u.dailyCapped == true
+        let weekly = u.weeklyUsage.map { " \(percent($0))%" } ?? ""
+        return StatusState(level: paused ? .yellow : .green,
+                           glyph: (paused ? "🟡" : "🟢") + weekly,
+                           headline: "Gateway: up", detail: statusText(u, now: now),
+                           usage: u, tokenTotals: totals)
     }
 }
 
